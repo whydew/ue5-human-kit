@@ -134,6 +134,16 @@ priv fn parse_py_val(b: [u8], mut pos: u64) -> std.json.Value fails { CliError }
         let s = parse_py_str(b, mut pos)?
         return std.json.Value.Str { value: s }
     }
+    if (c == 'r' || c == 'R') && pos + 1 < b.len() && (b[pos + 1] == '"' || b[pos + 1] == '\'') {
+        let q = b[pos + 1]
+        pos += 2
+        let start = pos
+        while pos < b.len() && b[pos] != q { pos += 1 }
+        if pos >= b.len() { fail CliError { msg: "unterminated raw string" } }
+        let s = std.text.from_utf8_slice(b[start..pos]) catch { _ => fail CliError { msg: "bad raw utf8" } }
+        pos += 1
+        return std.json.Value.Str { value: s }
+    }
     if (c >= '0' && c <= '9') || c == '-' || c == '+' {
         let n = parse_py_num(b, mut pos)?
         return std.json.Value.from_f64(n)

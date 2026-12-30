@@ -1,0 +1,485 @@
+namespace fitcli
+
+@inline
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+pub fn reflect101(idx: i64, n: i64) -> u64 {
+    if n <= 1 { return 0 }
+    let i = idx
+    while i < 0 || i >= n {
+        if i < 0 { i = -i }
+        if i >= n { i = 2 * n - 2 - i }
+    }
+    i.to_u64()
+}
+
+@inline
+pub fn reflect_edge(idx: i64, n: i64) -> u64 {
+    clamp_i64(idx, 0, n - 1).to_u64()
+}
+
+@inline
+pub fn srgb_to_lin_scalar(c: f64) -> f64 {
+    if c > 10.3 {
+        let base = (if c > 0.0 { c } else { 0.0 }) / 255.0
+        std.f64.pow((base + 0.055) / 1.055, 2.4)
+    } else {
+        c / 255.0 / 12.92
+    }
+}
+
+@inline
+pub fn lin_to_srgb_scalar(c: f64) -> f64 {
+    let v = if c > 0.0031308 {
+        let base = if c > 1e-9 { c } else { 1e-9 }
+        1.055 * std.f64.pow(base, 1.0 / 2.4) - 0.055
+    } else {
+        c * 12.92
+    }
+    v * 255.0
+}
+
+pub fn img_to_lin_log(img: Image, eps: f64) -> Vec<f64> {
+    let n = img.data.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push((srgb_to_lin_scalar(img.data[i].to_f64()) + eps).ln())
+    }
+    out
+}
+
+pub fn lin_log_to_img(src: [f64], w: u64, h: u64, ch: u64, eps: f64) -> Image {
+    let n = src.len()
+    let data: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = lin_to_srgb_scalar(src[i].exp() - eps)
+        let c = clamp_f64(v, 0.0, 255.0)
+        data.push(c.to_u8())
+    }
+    Image { w, h, ch, data }
+}
+
+/// Area downsample matching OpenCV INTER_AREA (fast exact integer block average when divisible).
+pub fn resize_area(src: [f64], sw: u64, sh: u64, ch: u64, dw: u64, dh: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(dw * dh * ch, 0.0)
+    if sw % dw == 0 && sh % dh == 0 {
+        let fx = sw / dw
+        let fy = sh / dh
+        let inv = 1.0 / (fx * fy).to_f64()
+        for y in 0..dh {
+            let y0 = y * fy
+            for x in 0..dw {
+                let x0 = x * fx
+                let o = (y * dw + x) * ch
+                for dy in 0..fy {
+                    let row = (y0 + dy) * sw
+                    for dx in 0..fx {
+                        let s = (row + x0 + dx) * ch
+                        for c in 0..ch { out[o + c] += src[s + c] }
+                    }
+                }
+                for c in 0..ch { out[o + c] *= inv }
+            }
+        }
+        return out
+    }
+    let sx = sw.to_f64() / dw.to_f64()
+    let sy = sh.to_f64() / dh.to_f64()
+    for y in 0..dh {
+        let y0 = y.to_f64() * sy
+        let y1 = (y + 1).to_f64() * sy
+        let iy0 = y0.floor().to_u64()
+        let iy1 = y1.ceil().to_u64()
+        if iy1 > sh { iy1 = sh }
+        for x in 0..dw {
+            let x0 = x.to_f64() * sx
+            let x1 = (x + 1).to_f64() * sx
+            let ix0 = x0.floor().to_u64()
+            let ix1 = x1.ceil().to_u64()
+            if ix1 > sw { ix1 = sw }
+            let o = (y * dw + x) * ch
+            let wsum = 0.0
+            for iy in iy0..iy1 {
+                let lo_y = if y0 > iy.to_f64() { y0 } else { iy.to_f64() }
+                let hi_y = if y1 < (iy + 1).to_f64() { y1 } else { (iy + 1).to_f64() }
+                let wy = hi_y - lo_y
+                if wy <= 0.0 { continue }
+                for ix in ix0..ix1 {
+                    let lo_x = if x0 > ix.to_f64() { x0 } else { ix.to_f64() }
+                    let hi_x = if x1 < (ix + 1).to_f64() { x1 } else { (ix + 1).to_f64() }
+                    let w = wy * (hi_x - lo_x)
+                    if w <= 0.0 { continue }
+                    let s = (iy * sw + ix) * ch
+                    wsum += w
+                    for c in 0..ch { out[o + c] += src[s + c] * w }
+                }
+            }
+            if wsum > 0.0 {
+                for c in 0..ch { out[o + c] /= wsum }
+            }
+        }
+    }
+    out
+}
+
+/// Bilinear resize matching OpenCV INTER_LINEAR.
+pub fn resize_linear(src: [f64], sw: u64, sh: u64, ch: u64, dw: u64, dh: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(dw * dh * ch, 0.0)
+    let sx = sw.to_f64() / dw.to_f64()
+    let sy = sh.to_f64() / dh.to_f64()
+    let sw_i = sw.to_i64()
+    let sh_i = sh.to_i64()
+    for y in 0..dh {
+        let fy = (y.to_f64() + 0.5) * sy - 0.5
+        let iy0 = fy.floor().to_i64()
+        let wy = fy - iy0.to_f64()
+        let ry0 = clamp_i64(iy0, 0, sh_i - 1).to_u64()
+        let ry1 = clamp_i64(iy0 + 1, 0, sh_i - 1).to_u64()
+        for x in 0..dw {
+            let fx = (x.to_f64() + 0.5) * sx - 0.5
+            let ix0 = fx.floor().to_i64()
+            let wx = fx - ix0.to_f64()
+            let rx0 = clamp_i64(ix0, 0, sw_i - 1).to_u64()
+            let rx1 = clamp_i64(ix0 + 1, 0, sw_i - 1).to_u64()
+            let s00 = (ry0 * sw + rx0) * ch
+            let s01 = (ry0 * sw + rx1) * ch
+            let s10 = (ry1 * sw + rx0) * ch
+            let s11 = (ry1 * sw + rx1) * ch
+            let o = (y * dw + x) * ch
+            let w00 = (1.0 - wx) * (1.0 - wy)
+            let w01 = wx * (1.0 - wy)
+            let w10 = (1.0 - wx) * wy
+            let w11 = wx * wy
+            for c in 0..ch {
+                out[o + c] = w00 * src[s00 + c] + w01 * src[s01 + c] + w10 * src[s10 + c] + w11 * src[s11 + c]
+            }
+        }
+    }
+    out
+}
+
+@inline
+priv fn cubic_w(d: f64) -> f64 {
+    // OpenCV INTER_CUBIC uses Catmull-Rom with a = -0.75
+    let a = -0.75
+    let x = d.abs()
+    if x < 1.0 {
+        ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+    } else if x < 2.0 {
+        ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
+/// Bicubic resize matching OpenCV INTER_CUBIC (a = -0.75).
+pub fn resize_cubic(src: [f64], sw: u64, sh: u64, ch: u64, dw: u64, dh: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(dw * dh * ch, 0.0)
+    let sx = sw.to_f64() / dw.to_f64()
+    let sy = sh.to_f64() / dh.to_f64()
+    let sw_i = sw.to_i64()
+    let sh_i = sh.to_i64()
+    // Precompute x weights & indices
+    let x_idx: Vec<u64> = Vec.with_capacity(dw * 4)
+    let x_wt: Vec<f64> = Vec.with_capacity(dw * 4)
+    for x in 0..dw {
+        let fx = (x.to_f64() + 0.5) * sx - 0.5
+        let ix = fx.floor().to_i64()
+        let dx = fx - ix.to_f64()
+        for k in -1..=2i64 {
+            x_idx.push(clamp_i64(ix + k, 0, sw_i - 1).to_u64())
+            x_wt.push(cubic_w(dx - k.to_f64()))
+        }
+    }
+    let tmp: Vec<f64> = Vec.filled(dw * ch, 0.0)
+    for y in 0..dh {
+        let fy = (y.to_f64() + 0.5) * sy - 0.5
+        let iy = fy.floor().to_i64()
+        let dy = fy - iy.to_f64()
+        let o_row = y * dw * ch
+        for ky in -1..=2i64 {
+            let wy = cubic_w(dy - ky.to_f64())
+            let ry = clamp_i64(iy + ky, 0, sh_i - 1).to_u64() * sw
+            for x in 0..dw {
+                let xb = x * 4
+                let t0 = x * ch
+                for c in 0..ch { tmp[t0 + c] = 0.0 }
+                for kx in 0..4u64 {
+                    let wx = x_wt[xb + kx]
+                    let s = (ry + x_idx[xb + kx]) * ch
+                    for c in 0..ch { tmp[t0 + c] += wx * src[s + c] }
+                }
+                let o = o_row + t0
+                for c in 0..ch { out[o + c] += wy * tmp[t0 + c] }
+            }
+        }
+    }
+    out
+}
+
+/// Separable Gaussian blur matching OpenCV GaussianBlur(img, (0, 0), sigma) with BORDER_REFLECT_101.
+pub fn gauss_blur(src: [f64], w: u64, h: u64, ch: u64, sigma: f64) -> Vec<f64> {
+    if sigma <= 0.0 {
+        let c: Vec<f64> = Vec.with_capacity(src.len())
+        for i in 0..src.len() { c.push(src[i]) }
+        return c
+    }
+    let rad = (sigma * 3.0).round_ties_even().to_i64()
+    let rad = if rad < 1 { 1 } else { rad }
+    let klen = (2 * rad + 1).to_u64()
+    let kern: Vec<f64> = Vec.with_capacity(klen)
+    let ksum = 0.0
+    let inv2s2 = -0.5 / (sigma * sigma)
+    for k in -rad..=rad {
+        let kf = k.to_f64()
+        let v = (kf * kf * inv2s2).exp()
+        kern.push(v)
+        ksum += v
+    }
+    for i in 0..klen { kern[i] /= ksum }
+
+    let tmp: Vec<f64> = Vec.filled(src.len(), 0.0)
+    let out: Vec<f64> = Vec.filled(src.len(), 0.0)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    // Horizontal
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let xi = x.to_i64()
+            let o = (row + x) * ch
+            for k in -rad..=rad {
+                let rx = reflect101(xi + k, wi)
+                let kw = kern[(k + rad).to_u64()]
+                let s = (row + rx) * ch
+                for c in 0..ch { tmp[o + c] += kw * src[s + c] }
+            }
+        }
+    }
+    // Vertical
+    for y in 0..h {
+        let yi = y.to_i64()
+        let row = y * w
+        for x in 0..w {
+            let o = (row + x) * ch
+            for k in -rad..=rad {
+                let ry = reflect101(yi + k, hi)
+                let kw = kern[(k + rad).to_u64()]
+                let s = (ry * w + x) * ch
+                for c in 0..ch { out[o + c] += kw * tmp[s + c] }
+            }
+        }
+    }
+    out
+}
+
+/// 2D connected components labeling matching cv2.connectedComponentsWithStats.
+/// Returns (n_labels, labels, stats) where stats is n_labels * 5: [left, top, width, height, area].
+pub fn cc2d_stats(mask: [u8], w: u64, h: u64, conn: u64) -> (u64, Vec<i32>, Vec<i32>) {
+    let total = w * h
+    let parent: Vec<i32> = Vec.with_capacity(total)
+    for i in 0..total { parent.push(i.to_i32()) }
+    let use8 = conn == 8
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let idx = row + x
+            if mask[idx] == 0 { continue }
+            if x > 0 && mask[idx - 1] != 0 {
+                uf_union(mut parent.view_of_mut(), idx, idx - 1)
+            }
+            if y > 0 {
+                let up = idx - w
+                if mask[up] != 0 { uf_union(mut parent.view_of_mut(), idx, up) }
+                if use8 && x > 0 && mask[up - 1] != 0 { uf_union(mut parent.view_of_mut(), idx, up - 1) }
+                if use8 && x + 1 < w && mask[up + 1] != 0 { uf_union(mut parent.view_of_mut(), idx, up + 1) }
+            }
+        }
+    }
+    let remap: Vec<i32> = Vec.filled(total, -1)
+    let labels: Vec<i32> = Vec.filled(total, 0)
+    let next_id: i32 = 1
+    for i in 0..total {
+        if mask[i] == 0 { continue }
+        let r = uf_find(mut parent.view_of_mut(), i)
+        if remap[r] < 0 {
+            remap[r] = next_id
+            next_id += 1
+        }
+        labels[i] = remap[r]
+    }
+    let n_lab = next_id.to_u64()
+    let stats: Vec<i32> = Vec.filled(n_lab * 5, 0)
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    for l in 0..n_lab {
+        let b = l * 5
+        stats[b] = wi
+        stats[b + 1] = hi
+        stats[b + 2] = -1
+        stats[b + 3] = -1
+    }
+    for y in 0..h {
+        let yi = y.to_i32()
+        let row = y * w
+        for x in 0..w {
+            let xi = x.to_i32()
+            let l = labels[row + x].to_u64()
+            if l == 0 { continue }
+            let b = l * 5
+            if xi < stats[b] { stats[b] = xi }
+            if yi < stats[b + 1] { stats[b + 1] = yi }
+            if xi > stats[b + 2] { stats[b + 2] = xi }
+            if yi > stats[b + 3] { stats[b + 3] = yi }
+            stats[b + 4] += 1
+        }
+    }
+    for l in 0..n_lab {
+        let b = l * 5
+        if stats[b + 4] == 0 {
+            stats[b] = 0
+            stats[b + 1] = 0
+            stats[b + 2] = 0
+            stats[b + 3] = 0
+        } else {
+            stats[b + 2] = stats[b + 2] - stats[b] + 1
+            stats[b + 3] = stats[b + 3] - stats[b + 1] + 1
+        }
+    }
+    (n_lab, labels, stats)
+}
+
+priv fn uf_find(mut parent: [i32], x: u64) -> u64 {
+    let r = x
+    while parent[r].to_u64() != r { r = parent[r].to_u64() }
+    let cur = x
+    while parent[cur].to_u64() != r {
+        let nxt = parent[cur].to_u64()
+        parent[cur] = r.to_i32()
+        cur = nxt
+    }
+    r
+}
+
+priv fn uf_union(mut parent: [i32], a: u64, b: u64) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra != rb {
+        if ra < rb { parent[rb] = ra.to_i32() } else { parent[ra] = rb.to_i32() }
+    }
+}
+
+/// Rectangular binary morph dilate (dil=true) or erode (dil=false).
+pub fn morph_u8(src: [u8], w: u64, h: u64, kw: u64, kh: u64, dil: bool) -> Vec<u8> {
+    let rx = (kw / 2).to_i64()
+    let ry = (kh / 2).to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let tmp: Vec<u8> = Vec.filled(w * h, 0)
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let xi = x.to_i64()
+            let acc: u8 = if dil { 0 } else { 1 }
+            for k in -rx..=rx {
+                let cx = xi + k
+                if cx < 0 || cx >= wi { continue }
+                let v = src[row + cx.to_u64()]
+                if dil { if v != 0 { acc = 1; break } } else { if v == 0 { acc = 0; break } }
+            }
+            tmp[row + x] = acc
+        }
+    }
+    for y in 0..h {
+        let yi = y.to_i64()
+        for x in 0..w {
+            let acc: u8 = if dil { 0 } else { 1 }
+            for k in -ry..=ry {
+                let cy = yi + k
+                if cy < 0 || cy >= hi { continue }
+                let v = tmp[cy.to_u64() * w + x]
+                if dil { if v != 0 { acc = 1; break } } else { if v == 0 { acc = 0; break } }
+            }
+            out[y * w + x] = acc
+        }
+    }
+    out
+}
+
+pub fn morph_open_u8(src: [u8], w: u64, h: u64, kw: u64, kh: u64) -> Vec<u8> {
+    let e = morph_u8(src, w, h, kw, kh, false)
+    morph_u8(e, w, h, kw, kh, true)
+}
+
+pub fn morph_close_u8(src: [u8], w: u64, h: u64, kw: u64, kh: u64) -> Vec<u8> {
+    let d = morph_u8(src, w, h, kw, kh, true)
+    morph_u8(d, w, h, kw, kh, false)
+}
+
+/// Convert RGB 8-bit image to OpenCV-scaled 8-bit CIELAB (L in 0..255, a/b centered at 128).
+pub fn rgb_to_lab_u8(img: Image) -> Vec<u8> {
+    let n = img.w * img.h
+    let out: Vec<u8> = Vec.with_capacity(n * 3)
+    for i in 0..n {
+        let p = i * img.ch
+        let r = srgb_to_lin_scalar(img.data[p].to_f64())
+        let g = srgb_to_lin_scalar(img.data[p + 1].to_f64())
+        let b = srgb_to_lin_scalar(img.data[p + 2].to_f64())
+        let x = (0.412453 * r + 0.357580 * g + 0.180423 * b) / 0.950456
+        let y = 0.212671 * r + 0.715160 * g + 0.072169 * b
+        let z = (0.019334 * r + 0.119193 * g + 0.950227 * b) / 1.088754
+        let fx = lab_f(x)
+        let fy = lab_f(y)
+        let fz = lab_f(z)
+        let l = 116.0 * fy - 16.0
+        let a = 500.0 * (fx - fy) + 128.0
+        let bb = 200.0 * (fy - fz) + 128.0
+        out.push(clamp_f64((l * 255.0 / 100.0).round_ties_even(), 0.0, 255.0).to_u8())
+        out.push(clamp_f64(a.round_ties_even(), 0.0, 255.0).to_u8())
+        out.push(clamp_f64(bb.round_ties_even(), 0.0, 255.0).to_u8())
+    }
+    out
+}
+
+@inline
+priv fn lab_f(t: f64) -> f64 {
+    if t > 0.008856 { std.f64.pow(t, 1.0 / 3.0) } else { 7.787 * t + 16.0 / 116.0 }
+}
+
+/// Exact median of u8 triples across a list of (index -> 3 bytes) samples using 256-bin histograms.
+pub fn median_u8_3(data: [u8], ch: u64, n_pixels: u64) -> [u8; 3] {
+    let h0: [u64; 256] = [0; 256]
+    let h1: [u64; 256] = [0; 256]
+    let h2: [u64; 256] = [0; 256]
+    for i in 0..n_pixels {
+        let p = i * ch
+        h0[data[p].to_u64()] += 1
+        h1[data[p + 1].to_u64()] += 1
+        h2[data[p + 2].to_u64()] += 1
+    }
+    let lo = (n_pixels - 1) / 2
+    let hi = n_pixels / 2
+    [hist_med(h0, lo, hi), hist_med(h1, lo, hi), hist_med(h2, lo, hi)]
+}
+
+pub fn hist_med(h: [u64; 256], lo: u64, hi: u64) -> u8 {
+    let acc: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    let got_a = false
+    for v in 0..256u64 {
+        acc += h[v]
+        if !got_a && acc > lo { a = v; got_a = true }
+        if acc > hi { b = v; break }
+    }
+    ((a + b) / 2).to_u8()
+}

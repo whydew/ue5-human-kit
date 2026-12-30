@@ -218,3 +218,85 @@ def test_cli_lattice_exes(tmp_path):
         grid = np.array(entry["grid"])
         assert grid.ndim == 4 and grid.shape[3] == 3 and np.isfinite(grid).all()
         assert np.abs(grid).max() > 0.01
+
+
+@pytest.mark.skipif(not _exe("jawline").is_file(), reason="Blood CLI jawline not built")
+def test_cli_jawline_exe(tmp_path):
+    (tmp_path / "ward").mkdir()
+    (tmp_path / "heads").mkdir()
+    (tmp_path / "roster").mkdir()
+    xs, ys = np.meshgrid(np.linspace(2.0, 6.0, 6), np.linspace(0.0, 4.0, 6))
+    zs = 148.0 + 0.2 * xs**2 - 0.1 * ys**2
+    verts = np.stack([xs, ys, zs], -1).reshape(-1, 3).astype("<f4")
+    tris = []
+    for j in range(5):
+        for i in range(5):
+            a = j * 6 + i
+            tris.append([a, a + 1, a + 6])
+            tris.append([a + 1, a + 7, a + 6])
+    tris = np.array(tris, dtype="<i4")
+    mats = np.full(len(tris), 8, dtype="<i4")
+    verts.tofile(tmp_path / "ward/posed_demo_face_v.bin")
+    tris.tofile(tmp_path / "ward/posed_demo_face_t.bin")
+    mats.tofile(tmp_path / "ward/posed_demo_face_m.bin")
+    (tmp_path / "posture.json").write_text(json.dumps({"demo": {"fwd": 0.2}}))
+    (tmp_path / "heads/demo.json").write_text(json.dumps({"push3": []}))
+    (tmp_path / "roster/demo.py").write_text(
+        "{'jawline': {'line': [(0.0, 149.0), (4.0, 149.0)], 'near': 1.5, 'far': 4.0, 'side': 1.5, 'top': 155.0, 'round': 0.8}}\n"
+    )
+    subprocess.run([str(_exe("jawline")), str(tmp_path), "demo"], check=True)
+    jaw_v = np.fromfile(tmp_path / "tmp/jaw_v.bin", "<f4").reshape(-1, 3)
+    assert jaw_v.shape == verts.shape and np.isfinite(jaw_v).all()
+    assert len(json.loads((tmp_path / "heads/demo.json").read_text())["push3"]) == 1
+
+
+@pytest.mark.skipif(not _exe("hd/edges").is_file(), reason="Blood CLI edges not built")
+def test_cli_edges_and_checks_headless(tmp_path):
+    (tmp_path / "hd").mkdir()
+    (tmp_path / "ward").mkdir()
+    out = {
+        "front": [[z, [[-10.0, 10.0]], [[-10.5, 10.5]]] for z in range(12, 146, 2)],
+        "back": [[z, [[-10.0, 10.0]], [[-10.5, 10.5]]] for z in range(12, 146, 2)],
+        "side": [[z, [[-8.0, 8.0]], [[-8.2, 8.2]]] for z in range(12, 146, 2)],
+    }
+    (tmp_path / "hd/demo_out.json").write_text(json.dumps(out))
+    r = subprocess.run([str(_exe("hd/edges")), "demo", "--work", str(tmp_path)], capture_output=True, text=True, check=True)
+    assert "half" in r.stdout and "0.5" in r.stdout
+
+    # Synthetic standing body vertices for checks_headless
+    rng = np.random.default_rng(1)
+    pts = rng.uniform([-16, -8, 60], [16, 8, 120], size=(800, 3)).astype("<f4")
+    pts.tofile(tmp_path / "ward/posed_demo_body_v.bin")
+    rc = subprocess.run([str(_exe("checks_headless")), str(tmp_path), "demo"], capture_output=True, text=True)
+    assert "hollow at the outside of the seat" in rc.stdout
+    assert "outline from the front" in rc.stdout
+    assert "crotch at" in rc.stdout
+
+
+@pytest.mark.skipif(not _exe("outline").is_file(), reason="Blood CLI image tools not built")
+def test_cli_image_tools_png_codec(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    (tmp_path / "refs").mkdir()
+    (tmp_path / "tex").mkdir()
+    (tmp_path / "roster").mkdir()
+    (tmp_path / "roster/demo.py").write_text("{'white_sheet': False, 'despot_top': 0.17, 'despot_side': 0.30}\n")
+
+    # outline.exe on a synthetic 2-panel RGB PNG
+    sheet = np.full((180, 240, 3), 240, dtype=np.uint8)
+    sheet[20:160, 25:85] = (40, 60, 120)
+    sheet[20:160, 145:205] = (40, 60, 120)
+    cv2.imwrite(str(tmp_path / "refs/demo_body.png"), sheet)
+    subprocess.run([str(_exe("outline")), "demo", "--work", str(tmp_path)], check=True)
+    mask = cv2.imread(str(tmp_path / "shots/mask_demo.png"), cv2.IMREAD_UNCHANGED)
+    assert mask.shape == (180, 240) and (mask > 0).sum() > 10000
+
+    # despot.exe & neckflat.exe round-trip on a real 128x128 RGB PNG
+    tex = np.full((128, 128, 3), (120, 150, 190), dtype=np.uint8)
+    tex[40:50, 40:50] = (60, 80, 110)
+    cv2.imwrite(str(tmp_path / "tex/demo_face_r9.png"), tex)
+    subprocess.run([str(_exe("despot")), str(tmp_path), "demo"], check=True)
+    out_d = cv2.imread(str(tmp_path / "tex/demo_face_r9.png"), cv2.IMREAD_UNCHANGED)
+    assert out_d.shape == (128, 128, 3) and out_d.dtype == np.uint8
+    subprocess.run([str(_exe("neckflat")), str(tmp_path), "demo"], check=True)
+    out_n = cv2.imread(str(tmp_path / "tex/demo_face_r9.png"), cv2.IMREAD_UNCHANGED)
+    assert out_n.shape == (128, 128, 3) and out_n.dtype == np.uint8

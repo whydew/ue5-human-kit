@@ -1,0 +1,172 @@
+namespace fitcli.despot
+
+priv fn despot_mask(s: u64, top: f64, side: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(s * s)
+    let denom = if s > 1 { (s - 1).to_f64() } else { 1.0 }
+    for y in 0..s {
+        let yf = y.to_f64() / denom
+        let wy = fitcli.smoothstep(top, top + 0.03, yf) * (1.0 - fitcli.smoothstep(0.655, 0.675, yf))
+        let ey_y = fitcli.smoothstep(0.262, 0.285, yf) * (1.0 - fitcli.smoothstep(0.395, 0.425, yf))
+        let mid_y = fitcli.smoothstep(0.34, 0.37, yf) * (1.0 - fitcli.smoothstep(0.64, 0.66, yf))
+        for x in 0..s {
+            let xf = (x.to_f64() / denom - 0.5).abs()
+            let eyes = (1.0 - fitcli.smoothstep(0.235, 0.265, xf)) * ey_y
+            let mid = (1.0 - fitcli.smoothstep(0.105, 0.135, xf)) * mid_y
+            let wx = 1.0 - fitcli.smoothstep(side, side + 0.03, xf)
+            out.push(wy * wx * (1.0 - eyes) * (1.0 - mid))
+        }
+    }
+    out
+}
+
+/// Elliptical morph (81x81, radius 40) computed only over masked pixels (k > 0.4).
+priv fn morph_ellipse_masked(src: [f64], mask: [f64], s: u64, rad: i64, dil: bool) -> Vec<f64> {
+    // Precompute row half-widths for MORPH_ELLIPSE(2*rad+1, 2*rad+1).
+    let klen = (2 * rad + 1).to_u64()
+    let hw: Vec<i64> = Vec.with_capacity(klen)
+    let r2 = (rad * rad).to_f64()
+    for dy in -rad..=rad {
+        let y2 = (dy * dy).to_f64()
+        let rem = ((r2 * (1.0 - y2 / r2)).sqrt() + 0.5).floor().to_i64()
+        hw.push(if rem >= 0 { rem } else { 0 })
+    }
+    let out: Vec<f64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    let si = s.to_i64()
+    let fill_val = if dil { -9.0 } else { 9.0 }
+    for y in 0..s {
+        let yi = y.to_i64()
+        for x in 0..s {
+            let idx = y * s + x
+            if mask[idx] <= 0.4 {
+                out[idx * 3] = fill_val
+                out[idx * 3 + 1] = fill_val
+                out[idx * 3 + 2] = fill_val
+                continue
+            }
+            let xi = x.to_i64()
+            let best0 = src[idx * 3]
+            let best1 = src[idx * 3 + 1]
+            let best2 = src[idx * 3 + 2]
+            for dy in -rad..=rad {
+                let ry = yi + dy
+                if ry < 0 || ry >= si { continue }
+                let h = hw[(dy + rad).to_u64()]
+                let x0 = if xi - h > 0 { xi - h } else { 0 }
+                let x1 = if xi + h < si - 1 { xi + h } else { si - 1 }
+                let row = ry.to_u64() * s
+                let cx = x0
+                while cx <= x1 {
+                    let p = (row + cx.to_u64()) * 3
+                    let v0 = src[p]
+                    let v1 = src[p + 1]
+                    let v2 = src[p + 2]
+                    if dil {
+                        if v0 > best0 { best0 = v0 }
+                        if v1 > best1 { best1 = v1 }
+                        if v2 > best2 { best2 = v2 }
+                    } else {
+                        if v0 < best0 { best0 = v0 }
+                        if v1 < best1 { best1 = v1 }
+                        if v2 < best2 { best2 = v2 }
+                    }
+                    cx += 1
+                }
+            }
+            out[idx * 3] = best0
+            out[idx * 3 + 1] = best1
+            out[idx * 3 + 2] = best2
+        }
+    }
+    out
+}
+
+/// Pure Blood port of fitting/tools/despot.py CLI:
+/// despot <work> <who..> [--roster <file>]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: despot <work> <who..>")
+                return 2
+            }
+            let work = args[0]
+            let s: u64 = 1024
+            let eps = 2e-3
+            let wi: u64 = 1
+            while wi < args.len() {
+                let who = args[wi]
+                wi += 1
+                let top = 0.17
+                let side = 0.30
+                let rp = std.path.join(work, "roster/$who.py")
+                let rtxt = std.sys.Fs.read_text(rp) catch { std.sys.IoError { .. } => "", _ => ? }
+                if rtxt.len() > 0 {
+                    let rdoc = fitcli.parse_py_or_json(rtxt)?
+                    if rdoc.get_view("despot_top") is .Some(tv) {
+                        if tv.as_f64() is .Some(f) { top = f }
+                    }
+                    if rdoc.get_view("despot_side") is .Some(sv) {
+                        if sv.as_f64() is .Some(f) { side = f }
+                    }
+                }
+                let fpath = std.path.join(work, "tex/${who}_face_r9.png")
+                let img = fitcli.read_png(fpath)?
+                let n = img.w
+                let ch = img.ch
+                if ch != 3 { fail fitcli.CliError { msg: "expected 3-channel RGB PNG: $fpath" } }
+                let lin = fitcli.img_to_lin_log(img, eps)
+                let q = fitcli.resize_area(lin, n, n, 3, s, s)
+                let k = despot_mask(s, top, side)
+                let lo = fitcli.gauss_blur(q, s, s, 3, 6.0)
+                let a: Vec<f64> = Vec.filled(s * s * 3, -9.0)
+                for i in 0..(s * s) {
+                    if k[i] > 0.4 {
+                        a[i * 3] = lo[i * 3]
+                        a[i * 3 + 1] = lo[i * 3 + 1]
+                        a[i * 3 + 2] = lo[i * 3 + 2]
+                    }
+                }
+                let mx = morph_ellipse_masked(a, k, s, 40, true)
+                for i in 0..(s * s) {
+                    if k[i] <= 0.4 {
+                        mx[i * 3] = 9.0
+                        mx[i * 3 + 1] = 9.0
+                        mx[i * 3 + 2] = 9.0
+                    }
+                }
+                let cl = morph_ellipse_masked(mx, k, s, 40, false)
+                let d: Vec<f64> = Vec.filled(s * s * 3, 0.0)
+                let most = 0.0
+                for i in 0..(s * s) {
+                    if k[i] > 0.4 {
+                        for c in 0..3u64 {
+                            let v = fitcli.clamp_f64(cl[i * 3 + c] - lo[i * 3 + c] - 0.03, 0.0, 0.7)
+                            d[i * 3 + c] = v
+                        }
+                    }
+                }
+                let d_sm = fitcli.gauss_blur(d, s, s, 3, 7.0)
+                for i in 0..(s * s) {
+                    let ki = k[i]
+                    for c in 0..3u64 {
+                        let v = d_sm[i * 3 + c] * ki
+                        d_sm[i * 3 + c] = v
+                        if v > most { most = v }
+                    }
+                }
+                let d_big = fitcli.resize_cubic(d_sm, s, s, 3, n, n)
+                for i in 0..lin.len() { lin[i] += d_big[i] }
+                let out_img = fitcli.lin_log_to_img(lin, n, n, 3, eps)
+                fitcli.write_png(fpath, out_img)?
+                std.sys.Stdio.write_out("spots filled $who most ${fitcli.round_dec(most, 2.0)}\n")?
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("despot error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("despot io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("despot utf8 error at $at"); 1 }
+        }
+    }
+}

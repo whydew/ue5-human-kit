@@ -1,0 +1,409 @@
+namespace fitcli.jawline
+
+@derive(Copy, Eq, Hash)
+priv struct VertKey {
+    rx: i64
+    ry: i64
+    rz: i64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeKey {
+    a: i32
+    b: i32
+}
+
+priv fn round_milli(v: f64) -> i64 {
+    (v * 1000.0).round_ties_even().to_i64()
+}
+
+priv fn get_num(v: view std.json.Value, key: str) -> f64 fails { fitcli.CliError } {
+    (v.get_view(key) ?? fail fitcli.CliError { msg: "jawline missing $key" }).as_f64()
+        ?? fail fitcli.CliError { msg: "jawline $key not number" }
+}
+
+priv fn nearest_dist_2d(line: [f64], n_line: u64, qy: f64, qz: f64) -> f64 {
+    let best2 = std.f64.INFINITY
+    for i in 0..n_line {
+        let dy = line[i * 2] - qy
+        let dz = line[i * 2 + 1] - qz
+        let d2 = dy * dy + dz * dz
+        if d2 < best2 { best2 = d2 }
+    }
+    best2.sqrt()
+}
+
+priv fn idw_query_k8(pts: [f64], disp: [f64], n_pts: u64, qx: f64, qy: f64, qz: f64) -> (f64, f64, f64) {
+    let kk = if n_pts < 8 { n_pts } else { 8 }
+    let best_d: [f64; 8] = [
+        std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY,
+        std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY,
+    ]
+    let best_i: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let worst: u64 = 0
+    for i in 0..n_pts {
+        let p = i * 3
+        let dx = pts[p] - qx
+        let dy = pts[p + 1] - qy
+        let dz = pts[p + 2] - qz
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d[worst] {
+            best_d[worst] = d2
+            best_i[worst] = i
+            let nw: u64 = 0
+            for j in 1..kk {
+                if best_d[j] > best_d[nw] { nw = j }
+            }
+            worst = nw
+        }
+    }
+    let wsum = 0.0
+    let ox = 0.0
+    let oy = 0.0
+    let oz = 0.0
+    for j in 0..kk {
+        let d = best_d[j].sqrt()
+        let wt = 1.0 / ((d + 0.08) * (d + 0.08))
+        let p = best_i[j] * 3
+        wsum += wt
+        ox += disp[p] * wt
+        oy += disp[p + 1] * wt
+        oz += disp[p + 2] * wt
+    }
+    (ox / wsum, oy / wsum, oz / wsum)
+}
+
+/// Port of fitting/tools/jawline.py CLI:
+/// jawline <work> <who> [dry] [--roster <file>] [--heads-dir <dir>] [--posture <file>]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: jawline <work> <who> [dry] [--roster <file>] [--heads-dir <dir>] [--posture <file>]")
+                return 2
+            }
+            let work = args[0]
+            let who = args[1]
+            let roster_path = std.path.join(work, "roster/$who.py")
+            let heads_dir = std.path.join(work, "heads")
+            let posture_path = std.path.join(work, "posture.json")
+            let dry = false
+            let ai: u64 = 2
+            while ai < args.len() {
+                if args[ai] == "dry" {
+                    dry = true
+                    ai += 1
+                } else if ai + 1 < args.len() && args[ai] == "--roster" {
+                    roster_path = args[ai + 1].clone()
+                    ai += 2
+                } else if ai + 1 < args.len() && args[ai] == "--heads-dir" {
+                    heads_dir = args[ai + 1].clone()
+                    ai += 2
+                } else if ai + 1 < args.len() && args[ai] == "--posture" {
+                    posture_path = args[ai + 1].clone()
+                    ai += 2
+                } else {
+                    ai += 1
+                }
+            }
+
+            let roster = fitcli.parse_py_or_json(std.sys.Fs.read_text(roster_path)?)?
+            let q = roster.get_view("jawline") ?? fail fitcli.CliError { msg: "roster missing jawline" }
+            let near_r = get_num(q, "near")?
+            let far_r = get_num(q, "far")?
+            let side_x = get_num(q, "side")?
+            let top_z = get_num(q, "top")?
+            let round_cm = get_num(q, "round")?
+            let line_val = q.get_view("line") ?? fail fitcli.CliError { msg: "jawline missing line" }
+            let nl_in = line_val.len()
+            if nl_in < 2 { fail fitcli.CliError { msg: "jawline line needs >= 2 points" } }
+            let raw_ly: Vec<f64> = Vec.with_capacity(nl_in)
+            let raw_lz: Vec<f64> = Vec.with_capacity(nl_in)
+            let arc: Vec<f64> = Vec.with_capacity(nl_in)
+            for i in 0..nl_in {
+                let pt = line_val.at_view(i) ?? fail fitcli.CliError { msg: "bad line point" }
+                let py = (pt.at_view(0) ?? fail fitcli.CliError { msg: "bad line[0]" }).as_f64() ?? fail fitcli.CliError { msg: "line[0] not num" }
+                let pz = (pt.at_view(1) ?? fail fitcli.CliError { msg: "bad line[1]" }).as_f64() ?? fail fitcli.CliError { msg: "line[1] not num" }
+                raw_ly.push(py)
+                raw_lz.push(pz)
+                if i == 0 {
+                    arc.push(0.0)
+                } else {
+                    let dy = py - raw_ly[i - 1]
+                    let dz = pz - raw_lz[i - 1]
+                    arc.push(arc[i - 1] + (dy * dy + dz * dz).sqrt())
+                }
+            }
+            let n_line: u64 = 200
+            let line_pts: Vec<f64> = Vec.with_capacity(n_line * 2)
+            let stot = arc[nl_in - 1]
+            let seg: u64 = 0
+            for i in 0..n_line {
+                let u = stot * i.to_f64() / (n_line - 1).to_f64()
+                while seg + 1 < nl_in && arc[seg + 1] < u { seg += 1 }
+                if seg + 1 >= nl_in || arc[seg + 1] <= arc[seg] {
+                    line_pts.push(raw_ly[seg])
+                    line_pts.push(raw_lz[seg])
+                } else {
+                    let f = (u - arc[seg]) / (arc[seg + 1] - arc[seg])
+                    line_pts.push(raw_ly[seg] + f * (raw_ly[seg + 1] - raw_ly[seg]))
+                    line_pts.push(raw_lz[seg] + f * (raw_lz[seg + 1] - raw_lz[seg]))
+                }
+            }
+
+            let base = std.path.join(work, "ward/posed_${who}_face")
+            let verts = fitcli.read_vec3_f32("${base}_v.bin")?
+            let tris_all = fitcli.read_tri_i32("${base}_t.bin")?
+            let mats = fitcli.read_i32_vec("${base}_m.bin")?
+            let nv = verts.len() / 3
+            let nt_all = tris_all.len() / 3
+            if mats.len() != nt_all { fail fitcli.CliError { msg: "material count mismatch" } }
+
+            // Deduplicate rounded vertices (matching np.unique(V.round(3), axis=0, return_inverse=True)).
+            let vmap: Map<VertKey, i32> = Map.new()
+            let ux: Vec<f64> = []
+            let inv: Vec<i32> = Vec.with_capacity(nv)
+            for i in 0..nv {
+                let key = VertKey {
+                    rx: round_milli(verts[i * 3]),
+                    ry: round_milli(verts[i * 3 + 1]),
+                    rz: round_milli(verts[i * 3 + 2]),
+                }
+                if vmap.get_cloned(key) is .Some(id) {
+                    inv.push(id)
+                } else {
+                    let id = (ux.len() / 3).to_i32()
+                    vmap.insert(key, id)
+                    ux.push(key.rx.to_f64() / 1000.0)
+                    ux.push(key.ry.to_f64() / 1000.0)
+                    ux.push(key.rz.to_f64() / 1000.0)
+                    inv.push(id)
+                }
+            }
+            let nu = ux.len() / 3
+
+            // Collect unique undirected edges from material == 8 triangles.
+            let eset: Set<EdgeKey> = Set.new()
+            let eu: Vec<i32> = []
+            let ev: Vec<i32> = []
+            let ew: Vec<f64> = []
+            let deg: Vec<u32> = Vec.filled(nu, 0)
+            for t in 0..nt_all {
+                if mats[t] != 8 { continue }
+                let a = inv[tris_all[t * 3].to_u64()]
+                let b = inv[tris_all[t * 3 + 1].to_u64()]
+                let c = inv[tris_all[t * 3 + 2].to_u64()]
+                let pairs: [EdgeKey; 3] = [
+                    if a < b { EdgeKey { a, b } } else { EdgeKey { a: b, b: a } },
+                    if b < c { EdgeKey { a: b, b: c } } else { EdgeKey { a: c, b: b } },
+                    if c < a { EdgeKey { a: c, b: a } } else { EdgeKey { a: a, b: c } },
+                ]
+                for p in 0..3 {
+                    let ek = pairs[p]
+                    if eset.insert(ek) {
+                        let ia = ek.a.to_u64()
+                        let ib = ek.b.to_u64()
+                        let ex = ux[ia * 3] - ux[ib * 3]
+                        let ey = ux[ia * 3 + 1] - ux[ib * 3 + 1]
+                        let ez = ux[ia * 3 + 2] - ux[ib * 3 + 2]
+                        let len = (ex * ex + ey * ey + ez * ez).sqrt()
+                        let denom = if len > 0.03 { len } else { 0.03 }
+                        eu.push(ek.a)
+                        ev.push(ek.b)
+                        ew.push(1.0 / denom)
+                        deg[ia] += 1
+                        deg[ib] += 1
+                    }
+                }
+            }
+            let ne = eu.len()
+
+            // Build CSR row-normalized adjacency A.
+            let ptr: Vec<u64> = Vec.filled(nu + 1, 0)
+            for i in 0..nu { ptr[i + 1] = ptr[i] + deg[i].to_u64() }
+            let cur: Vec<u64> = Vec.with_capacity(nu)
+            for i in 0..nu { cur.push(ptr[i]) }
+            let nbr: Vec<u32> = Vec.filled(ne * 2, 0)
+            let wgt: Vec<f64> = Vec.filled(ne * 2, 0.0)
+            let rsum: Vec<f64> = Vec.filled(nu, 0.0)
+            for e in 0..ne {
+                let a = eu[e].to_u64()
+                let b = ev[e].to_u64()
+                let w = ew[e]
+                let pa = cur[a]
+                nbr[pa] = b.to_u32()
+                wgt[pa] = w
+                cur[a] = pa + 1
+                rsum[a] += w
+                let pb = cur[b]
+                nbr[pb] = a.to_u32()
+                wgt[pb] = w
+                cur[b] = pb + 1
+                rsum[b] += w
+            }
+            for i in 0..nu {
+                let denom = if rsum[i] > 1e-9 { rsum[i] } else { 1e-9 }
+                for p in ptr[i]..ptr[i + 1] {
+                    wgt[p] /= denom
+                }
+            }
+
+            // Compute vertex weights k.
+            let kw: Vec<f64> = Vec.filled(nu, 0.0)
+            let k_gt_01: u64 = 0
+            let lo_x = std.f64.INFINITY
+            let lo_y = std.f64.INFINITY
+            let lo_z = std.f64.INFINITY
+            let hi_x = std.f64.NEG_INFINITY
+            let hi_y = std.f64.NEG_INFINITY
+            let hi_z = std.f64.NEG_INFINITY
+            for i in 0..nu {
+                if deg[i] == 0 { continue }
+                let px = ux[i * 3]
+                let py = ux[i * 3 + 1]
+                let pz = ux[i * 3 + 2]
+                let ax = px.abs()
+                if ax >= 11.0 { continue }
+                let d = nearest_dist_2d(line_pts, n_line, py, pz)
+                let w = (1.0 - fitcli.smoothstep(near_r, far_r, d))
+                    * fitcli.smoothstep(side_x, side_x + 1.5, ax)
+                    * (1.0 - fitcli.smoothstep(top_z - 0.8, top_z + 0.3, pz))
+                kw[i] = w
+                if w > 0.1 { k_gt_01 += 1 }
+                if w > 0.02 {
+                    if px < lo_x { lo_x = px }
+                    if py < lo_y { lo_y = py }
+                    if pz < lo_z { lo_z = pz }
+                    if px > hi_x { hi_x = px }
+                    if py > hi_y { hi_y = py }
+                    if pz > hi_z { hi_z = pz }
+                }
+            }
+            if lo_x.is_infinite() { fail fitcli.CliError { msg: "no vertices in jawline band" } }
+
+            // Median spacing h among edges with both endpoints k > 0.5.
+            let lens: Vec<f64> = []
+            for e in 0..ne {
+                if kw[eu[e].to_u64()] > 0.5 && kw[ev[e].to_u64()] > 0.5 {
+                    lens.push(1.0 / ew[e])
+                }
+            }
+            if lens.len() == 0 { fail fitcli.CliError { msg: "no interior jawline edges" } }
+            let h = fitcli.percentile_linear(mut lens, 0.5)
+            let iters = (2.0 * (round_cm / h) * (round_cm / h)).to_u64()
+
+            // Damped Laplacian smoothing.
+            let cur_y: Vec<f64> = ux.clone()
+            let nxt_y: Vec<f64> = Vec.filled(nu * 3, 0.0)
+            for _ in 0..iters {
+                for i in 0..nu {
+                    let b = i * 3
+                    let wi = 0.5 * kw[i]
+                    if wi == 0.0 {
+                        nxt_y[b] = cur_y[b]
+                        nxt_y[b + 1] = cur_y[b + 1]
+                        nxt_y[b + 2] = cur_y[b + 2]
+                    } else {
+                        let sx = 0.0
+                        let sy = 0.0
+                        let sz = 0.0
+                        for p in ptr[i]..ptr[i + 1] {
+                            let j = nbr[p].to_u64() * 3
+                            let ww = wgt[p]
+                            sx += ww * cur_y[j]
+                            sy += ww * cur_y[j + 1]
+                            sz += ww * cur_y[j + 2]
+                        }
+                        nxt_y[b] = cur_y[b] + wi * (sx - cur_y[b])
+                        nxt_y[b + 1] = cur_y[b + 1] + wi * (sy - cur_y[b + 1])
+                        nxt_y[b + 2] = cur_y[b + 2] + wi * (sz - cur_y[b + 2])
+                    }
+                }
+                for j in 0..(nu * 3) { cur_y[j] = nxt_y[j] }
+            }
+
+            let disp: Vec<f64> = Vec.with_capacity(nu * 3)
+            let max_mv = 0.0
+            let out_min = std.f64.INFINITY
+            let out_max = std.f64.NEG_INFINITY
+            for i in 0..nu {
+                let b = i * 3
+                let dx = cur_y[b] - ux[b]
+                let dy = cur_y[b + 1] - ux[b + 1]
+                let dz = cur_y[b + 2] - ux[b + 2]
+                disp.push(dx)
+                disp.push(dy)
+                disp.push(dz)
+                let nm = (dx * dx + dy * dy + dz * dz).sqrt()
+                if nm > max_mv { max_mv = nm }
+                if kw[i] > 0.5 {
+                    let sgn: f64 = if ux[b] > 0.0 { 1.0 } else if ux[b] < 0.0 { -1.0 } else { 0.0 }
+                    let ov = dx * sgn
+                    if ov < out_min { out_min = ov }
+                    if ov > out_max { out_max = ov }
+                }
+            }
+
+            // Write tmp/jaw_v.bin = (V + D[inv]).astype("<f4")
+            let jaw_v: Vec<f64> = Vec.with_capacity(nv * 3)
+            for i in 0..nv {
+                let id = inv[i].to_u64() * 3
+                jaw_v.push(verts[i * 3] + disp[id])
+                jaw_v.push(verts[i * 3 + 1] + disp[id + 1])
+                jaw_v.push(verts[i * 3 + 2] + disp[id + 2])
+            }
+            let tmp_dir = std.path.join(work, "tmp")
+            std.sys.Fs.make_dir_all(tmp_dir)?
+            fitcli.write_f32_vec(std.path.join(tmp_dir, "jaw_v.bin"), jaw_v)?
+
+            std.sys.Stdio.write_out("$who points $k_gt_01 spacing ${fitcli.round_dec(h, 2.0)} moved at most ${fitcli.round_dec(max_mv, 2.0)} outwards ${fitcli.round_dec(out_min, 2.0)} ${fitcli.round_dec(out_max, 2.0)}\n")?
+
+            if !dry {
+                let on_pts: Vec<f64> = []
+                let on_disp: Vec<f64> = []
+                for i in 0..nu {
+                    if deg[i] > 0 {
+                        let b = i * 3
+                        on_pts.push(ux[b])
+                        on_pts.push(ux[b + 1])
+                        on_pts.push(ux[b + 2])
+                        on_disp.push(disp[b])
+                        on_disp.push(disp[b + 1])
+                        on_disp.push(disp[b + 2])
+                    }
+                }
+                let n_on = on_pts.len() / 3
+                let g = 0.4
+                let ox = (lo_x - 1.0).floor()
+                let oy = (lo_y - 1.0).floor()
+                let oz = (lo_z - 1.0).floor()
+                let nx = (((hi_x + 1.0) - ox) / g).ceil().to_u64() + 1
+                let ny = (((hi_y + 1.0) - oy) / g).ceil().to_u64() + 1
+                let nz = (((hi_z + 1.0) - oz) / g).ceil().to_u64() + 1
+                let grid: Vec<f64> = Vec.with_capacity(nx * ny * nz * 3)
+                for ix in 0..nx {
+                    let gx = ox + ix.to_f64() * g
+                    for iy in 0..ny {
+                        let gy = oy + iy.to_f64() * g
+                        for iz in 0..nz {
+                            let gz = oz + iz.to_f64() * g
+                            let (fx, fy, fz) = idw_query_k8(on_pts, on_disp, n_on, gx, gy, gz)
+                            grid.push(fx)
+                            grid.push(fy)
+                            grid.push(fz)
+                        }
+                    }
+                }
+                fitcli.append_push3(work, who, heads_dir, posture_path, ox, oy, oz, g, nx, ny, nz, grid)?
+                std.sys.Stdio.write_out("lattice [$nx $ny $nz] added\n")?
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("jawline error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("jawline io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("jawline utf8 error at $at"); 1 }
+            std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("jawline json error at $at: expected $expected"); 1 }
+        }
+    }
+}

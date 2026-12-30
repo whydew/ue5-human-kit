@@ -1,0 +1,164 @@
+namespace fitcli.dress
+
+priv fn segs_min(row: [u8], least: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let in_run = false
+    let start: u64 = 0
+    for x in 0..row.len() {
+        if row[x] != 0 && !in_run {
+            in_run = true
+            start = x
+        } else if row[x] == 0 && in_run {
+            in_run = false
+            if x - start > least { out.push((start, x)) }
+        }
+    }
+    if in_run && row.len() - start > least { out.push((start, row.len())) }
+    out
+}
+
+priv fn mask_largest(data: [u8], w: u64, h: u64, ch: u64, thr: i32) -> (Vec<u8>, u64, f64, f64) {
+    let top_h = if h < 6 { h } else { 6 }
+    let side_w = if w < 3 { w } else { 3 }
+    let n_samp = top_h * w + h * side_w
+    let samples: Vec<u8> = Vec.with_capacity(n_samp * 3)
+    for y in 0..top_h {
+        for x in 0..w {
+            let p = (y * w + x) * ch
+            samples.push(data[p]); samples.push(data[p + 1]); samples.push(data[p + 2])
+        }
+    }
+    for y in 0..h {
+        for x in 0..side_w {
+            let p = (y * w + x) * ch
+            samples.push(data[p]); samples.push(data[p + 1]); samples.push(data[p + 2])
+        }
+    }
+    let bg = fitcli.median_u8_3(samples, 3, n_samp)
+    let b0 = bg[0].to_i32()
+    let b1 = bg[1].to_i32()
+    let b2 = bg[2].to_i32()
+    let raw: Vec<u8> = Vec.with_capacity(w * h)
+    for i in 0..(w * h) {
+        let p = i * ch
+        let d0 = (data[p].to_i32() - b0).abs()
+        let d1 = (data[p + 1].to_i32() - b1).abs()
+        let d2 = (data[p + 2].to_i32() - b2).abs()
+        let mx = if d0 >= d1 && d0 >= d2 { d0 } else if d1 >= d2 { d1 } else { d2 }
+        raw.push(if mx > thr { 1 } else { 0 })
+    }
+    let (nl, labels, stats) = fitcli.cc2d_stats(raw, w, h, 8)
+    let best_id: i32 = 1
+    let best_area: i32 = -1
+    for l in 1..nl {
+        let a = stats[l * 5 + 4]
+        if a > best_area { best_area = a; best_id = l.to_i32() }
+    }
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    let ymin = h
+    let ymax: u64 = 0
+    for y in 0..h {
+        let any = false
+        for x in 0..w {
+            let hit = labels[y * w + x] == best_id
+            out.push(if hit { 1 } else { 0 })
+            if hit { any = true }
+        }
+        if any {
+            if y < ymin { ymin = y }
+            ymax = y
+        }
+    }
+    (out, ymax, ymin.to_f64(), ymax.to_f64())
+}
+
+/// Pure Blood port of fitting/tools/hd/dress.py CLI:
+/// dress <who> <nn> [height_cm] [low_z] [--work <dir>]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: dress <who> <nn> [height_cm] [low_z] [--work <dir>]")
+                return 2
+            }
+            let who = args[0]
+            let nn = args[1]
+            let h_cm = 174.5
+            let low_z = -4.2
+            let work = "."
+            let pos_idx: u64 = 0
+            let ai: u64 = 2
+            while ai < args.len() {
+                if ai + 1 < args.len() && args[ai] == "--work" { work = args[ai + 1].clone(); ai += 2 }
+                else {
+                    if pos_idx == 0 { h_cm = std.num.parse_f64(args[ai]) catch { _ => 174.5 } }
+                    else if pos_idx == 1 { low_z = std.num.parse_f64(args[ai]) catch { _ => -4.2 } }
+                    pos_idx += 1
+                    ai += 1
+                }
+            }
+            let rp = std.path.join(work, "roster/$who.py")
+            let rdoc = fitcli.parse_py_or_json(std.sys.Fs.read_text(rp)?)?
+            let drawings = (rdoc.get_view("drawings") ?? fail fitcli.CliError { msg: "roster missing drawings" }).as_str()
+                ?? fail fitcli.CliError { msg: "drawings not str" }
+            let dpath = if nn == "01" { "$drawings/body.png" } else { "$drawings/outfits/$nn.png" }
+            let dimg = fitcli.read_png(dpath)?
+            let q = dimg.w / 4
+            let df: Vec<f64> = Vec.with_capacity(dimg.data.len())
+            for i in 0..dimg.data.len() { df.push(dimg.data[i].to_f64()) }
+            let big_w = dimg.w * 3
+            let big_h = dimg.h * 3
+            let big_f = fitcli.resize_cubic(df, dimg.w, dimg.h, dimg.ch, big_w, big_h)
+            let big_u8: Vec<u8> = Vec.with_capacity(big_f.len())
+            for i in 0..big_f.len() {
+                big_u8.push(fitcli.clamp_f64(big_f[i].round_ties_even(), 0.0, 255.0).to_u8())
+            }
+
+            let panels: [u64; 3] = [0, 2, 3]
+            let names: [str; 3] = ["front", "side", "back"]
+            for vi in 0..3u64 {
+                let pi = panels[vi]
+                let vname = names[vi]
+                let pw = q * 3
+                let ch = dimg.ch
+                let crop: Vec<u8> = Vec.with_capacity(pw * big_h * ch)
+                for y in 0..big_h {
+                    let row = (y * big_w + pi * pw) * ch
+                    for x in 0..(pw * ch) { crop.push(big_u8[row + x]) }
+                }
+                let (ma, y1a, y0af, y1af) = mask_largest(crop, pw, big_h, ch, 34)
+                let pca = (y1af - y0af) / h_cm
+                let oimg = fitcli.read_png(std.path.join(work, "shots/o${nn}_${who}_$vname.png"))?
+                let (mb, y1b, y0bf, y1bf) = mask_largest(oimg.data, oimg.w, oimg.h, oimg.ch, 20)
+                let pcb = (y1bf - y0bf) / h_cm
+                std.sys.Stdio.write_out("$vname px/cm ${fitcli.round_dec(pca, 2.0)} ${fitcli.round_dec(pcb, 2.0)}\n")?
+                let z: i64 = 60
+                while z < 152 {
+                    let ya = (y1a.to_f64() - (z.to_f64() - low_z) * pca).to_u64()
+                    let yb = (y1b.to_f64() - (z.to_f64() - low_z) * pcb).to_u64()
+                    let ra = if ya < big_h { segs_min(ma[(ya * pw)..((ya + 1) * pw)], 4) } else { [] }
+                    let rb = if yb < oimg.h { segs_min(mb[(yb * oimg.w)..((yb + 1) * oimg.w)], 4) } else { [] }
+                    let line = "  $z drawn ["
+                    for k in 0..ra.len() {
+                        if k > 0 { line.push(", ") }
+                        line.push("${fitcli.round_dec((ra[k].1 - ra[k].0).to_f64() / pca, 1.0)}")
+                    }
+                    line.push("]  ours [")
+                    for k in 0..rb.len() {
+                        if k > 0 { line.push(", ") }
+                        line.push("${fitcli.round_dec((rb[k].1 - rb[k].0).to_f64() / pcb, 1.0)}")
+                    }
+                    line.push("]\n")
+                    std.sys.Stdio.write_out(line)?
+                    z += 4
+                }
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("dress error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("dress io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("dress utf8 error at $at"); 1 }
+        }
+    }
+}

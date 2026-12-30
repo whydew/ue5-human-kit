@@ -12,4 +12,14 @@ blood check && blood lint && \
     blood build fitcli.nape.main -o "$out/nape$ext" && \
     blood build fitcli.earmove.main -o "$out/earmove$ext" && \
     blood build fitcli.headwide.main -o "$out/headwide$ext" && \
-    blood build fitcli.nosewide.main -o "$out/nosewide$ext"
+    blood build fitcli.nosewide.main -o "$out/nosewide$ext" && \
+    blood build fitcli.jawline.main -o "$out/jawline$ext" && \
+    blood build fitcli.despot.main -o "$out/despot$ext" && \
+    blood build fitcli.neckflat.main -o "$out/neckflat$ext" && \
+    blood build fitcli.outline.main -o "$out/outline$ext" && \
+    blood build fitcli.trim.main -o "$out/trim$ext" && \
+    blood build fitcli.checks.main -o "$out/checks_headless$ext" && \
+    blood build fitcli.edges.main -o "$out/hd/edges$ext" && \
+    blood build fitcli.sil2.main -o "$out/hd/sil2$ext" && \
+    blood build fitcli.dress.main -o "$out/hd/dress$ext" && \
+    blood build fitcli.fit.main -o "$out/../fit$ext"

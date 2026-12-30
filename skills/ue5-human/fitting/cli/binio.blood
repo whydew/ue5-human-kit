@@ -45,6 +45,26 @@ pub fn read_tri_i32(path: str) -> Vec<i32> needs { std.sys.Fs } fails { std.sys.
     out
 }
 
+pub fn read_i32_vec(path: str) -> Vec<i32> needs { std.sys.Fs } fails { std.sys.IoError, CliError } {
+    let raw = std.sys.Fs.read(path)?
+    let rv = raw.view_of()
+    if rv.len() % 4 != 0 { fail CliError { msg: "expected i32 binary file: $path" } }
+    let n = rv.len() / 4
+    let out: Vec<i32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(read_i32_le(rv, i * 4))
+    }
+    out
+}
+
+pub fn write_f32_vec(path: str, data: [f64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 4)
+    for i in 0..data.len() {
+        out.push_u32_le(data[i].to_f32().to_bits())
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
 /// Build an uncompressed NumPy `.npy` v1.0 payload for a 2D little-endian `<i4` array (rows, cols).
 pub fn encode_npy_i32_2d(data: [i32], rows: u64, cols: u64) -> Vec<u8> {
     let dict = "{'descr': '<i4', 'fortran_order': False, 'shape': ($rows, $cols), }"

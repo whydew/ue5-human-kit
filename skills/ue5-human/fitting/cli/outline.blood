@@ -1,0 +1,196 @@
+namespace fitcli.outline
+
+/// Pure Blood port of fitting/tools/outline.py silhouette cutting & panel detection.
+/// Usage: outline <who..> [--work <dir>]
+pub fn cut_silhouette(img: fitcli.Image, tol: f64, white: bool) -> Vec<u8> {
+    let w = img.w
+    let h = img.h
+    let lab = fitcli.rgb_to_lab_u8(img)
+    // Collect edge sample strips: top 12 rows, left 8 cols, right 8 cols.
+    let top_h = if h < 12 { h } else { 12 }
+    let side_w = if w < 8 { w } else { 8 }
+    let n_samp = top_h * w + h * side_w * 2
+    let samples: Vec<u8> = Vec.with_capacity(n_samp * 3)
+    for y in 0..top_h {
+        let row = y * w
+        for x in 0..w {
+            let p = (row + x) * 3
+            samples.push(lab[p]); samples.push(lab[p + 1]); samples.push(lab[p + 2])
+        }
+    }
+    for y in 0..h {
+        let row = y * w
+        for x in 0..side_w {
+            let p = (row + x) * 3
+            samples.push(lab[p]); samples.push(lab[p + 1]); samples.push(lab[p + 2])
+        }
+        for x in (w - side_w)..w {
+            let p = (row + x) * 3
+            samples.push(lab[p]); samples.push(lab[p + 1]); samples.push(lab[p + 2])
+        }
+    }
+    let med = fitcli.median_u8_3(samples, 3, n_samp)
+    let p0 = med[0].to_i32()
+    let p1 = med[1].to_i32()
+    let p2 = med[2].to_i32()
+    let raw: Vec<u8> = Vec.with_capacity(w * h)
+    for i in 0..(w * h) {
+        let idx = i * 3
+        let dl = lab[idx].to_i32() - p0
+        let da = (lab[idx + 1].to_i32() - p1).abs()
+        let db = (lab[idx + 2].to_i32() - p2).abs()
+        let chroma = da + db
+        let hit = chroma > 9 || dl < -45 || (dl.abs().to_f64() * 0.35 + chroma.to_f64()) > tol
+        raw.push(if hit { 1 } else { 0 })
+    }
+    let m = fitcli.morph_close_u8(fitcli.morph_open_u8(raw, w, h, 3, 3), w, h, 5, 5)
+    if !white { return m }
+
+    // White cloth on cream paper: flood-fill background from border edges through low-gradient pixels.
+    let vis: Vec<u8> = Vec.filled(w * h, 0)
+    let qx: Vec<u64> = []
+    let qy: Vec<u64> = []
+    let x: u64 = 4
+    while x < w {
+        if m[3 * w + x] == 0 && vis[3 * w + x] == 0 {
+            vis[3 * w + x] = 1; qx.push(x); qy.push(3)
+        }
+        let yb = if h > 4 { h - 4 } else { 0 }
+        if m[yb * w + x] == 0 && vis[yb * w + x] == 0 {
+            vis[yb * w + x] = 1; qx.push(x); qy.push(yb)
+        }
+        x += 40
+    }
+    let head: u64 = 0
+    let ch = img.ch
+    while head < qx.len() {
+        let cx = qx[head]
+        let cy = qy[head]
+        head += 1
+        let cp = (cy * w + cx) * ch
+        let c0 = img.data[cp].to_i32()
+        let c1 = img.data[cp + 1].to_i32()
+        let c2 = img.data[cp + 2].to_i32()
+        let dx4: [i64; 4] = [-1, 1, 0, 0]
+        let dy4: [i64; 4] = [0, 0, -1, 1]
+        for k in 0..4u64 {
+            let nx_i = cx.to_i64() + dx4[k]
+            let ny_i = cy.to_i64() + dy4[k]
+            if nx_i < 0 || ny_i < 0 || nx_i >= w.to_i64() || ny_i >= h.to_i64() { continue }
+            let nx = nx_i.to_u64()
+            let ny = ny_i.to_u64()
+            let ni = ny * w + nx
+            if vis[ni] != 0 || m[ni] != 0 { continue }
+            let np = ni * ch
+            if (img.data[np].to_i32() - c0).abs() <= 4
+                && (img.data[np + 1].to_i32() - c1).abs() <= 4
+                && (img.data[np + 2].to_i32() - c2).abs() <= 4 {
+                vis[ni] = 1; qx.push(nx); qy.push(ny)
+            }
+        }
+    }
+    let r: Vec<u8> = Vec.with_capacity(w * h)
+    for i in 0..(w * h) { r.push(if vis[i] == 0 { 1 } else { 0 }) }
+    let r_open = fitcli.morph_open_u8(r, w, h, 5, 5)
+    let y_lo = (0.2 * h.to_f64()).to_u64()
+    let y_hi = (0.47 * h.to_f64()).to_u64()
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let keep_r = y >= y_lo && y < y_hi
+        for x2 in 0..w {
+            let i = y * w + x2
+            let rv = if keep_r { r_open[i] } else { 0 }
+            out.push(if m[i] != 0 || rv != 0 { 1 } else { 0 })
+        }
+    }
+    out
+}
+
+/// Find the n largest panels sorted left-to-right: (x0, x1, y0, y1).
+pub fn find_panels(m: [u8], w: u64, h: u64, n: u64) -> Vec<(i32, i32, i32, i32)> {
+    let dil = fitcli.morph_u8(m, w, h, 3, 3, true)
+    let (nl, _, stats) = fitcli.cc2d_stats(dil, w, h, 8)
+    let order: Vec<(i32, i32, i32, i32, i32)> = []
+    for l in 1..nl {
+        let b = l * 5
+        order.push((stats[b + 4], stats[b], stats[b] + stats[b + 2], stats[b + 1], stats[b + 1] + stats[b + 3]))
+    }
+    // Sort descending by area.
+    for i in 1..order.len() {
+        let cur = order[i]
+        let j = i
+        while j > 0 && order[j - 1].0 < cur.0 {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = cur
+    }
+    let keep = if order.len() < n { order.len() } else { n }
+    let out: Vec<(i32, i32, i32, i32)> = []
+    for i in 0..keep {
+        out.push((order[i].1, order[i].2, order[i].3, order[i].4))
+    }
+    // Sort ascending by x0.
+    for i in 1..out.len() {
+        let cur = out[i]
+        let j = i
+        while j > 0 && out[j - 1].0 > cur.0 {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 1 {
+                std.sys.Stdio.eprintln("usage: outline <who..> [--work <dir>]")
+                return 2
+            }
+            let work = "."
+            let whos: Vec<str> = []
+            let ai: u64 = 0
+            while ai < args.len() {
+                if ai + 1 < args.len() && args[ai] == "--work" { work = args[ai + 1].clone(); ai += 2 }
+                else { whos.push(args[ai].clone()); ai += 1 }
+            }
+            for who in whos {
+                let white = false
+                let rp = std.path.join(work, "roster/$who.py")
+                let rtxt = std.sys.Fs.read_text(rp) catch { std.sys.IoError { .. } => "", _ => ? }
+                if rtxt.len() > 0 {
+                    let rdoc = fitcli.parse_py_or_json(rtxt)?
+                    if rdoc.get_view("white_sheet") is .Some(wv) {
+                        if wv.as_bool() is .Some(b) { white = b }
+                    }
+                }
+                let img = fitcli.read_png(std.path.join(work, "refs/${who}_body.png"))?
+                let w = img.w
+                let h = img.h
+                let m = cut_silhouette(img, 20.0, white)
+                let out_data: Vec<u8> = Vec.with_capacity(m.len())
+                for i in 0..m.len() { out_data.push(if m[i] != 0 { 255 } else { 0 }) }
+                let shots = std.path.join(work, "shots")
+                std.sys.Fs.make_dir_all(shots)?
+                fitcli.write_png(std.path.join(shots, "mask_$who.png"), fitcli.Image { w, h, ch: 1, data: out_data })?
+                let p = find_panels(m, w, h, 4)
+                let msg = "$who ($h, $w) ["
+                for i in 0..p.len() {
+                    if i > 0 { msg.push(", ") }
+                    msg.push("(${p[i].0}, ${p[i].1}, ${p[i].2}, ${p[i].3})")
+                }
+                msg.push("]\n")
+                std.sys.Stdio.write_out(msg)?
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("outline error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("outline io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("outline utf8 error at $at"); 1 }
+        }
+    }
+}

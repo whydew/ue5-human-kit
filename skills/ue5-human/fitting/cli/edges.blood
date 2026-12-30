@@ -1,0 +1,398 @@
+namespace fitcli.edges
+
+@derive(Copy)
+priv struct RowDiff {
+    z: i64
+    has_half: bool
+    half: f64
+    has_arm_out: bool
+    arm_out: f64
+    has_arm_in: bool
+    arm_in: f64
+    has_leg_out: bool
+    leg_out: f64
+    has_leg_in: bool
+    leg_in: f64
+    has_back: bool
+    back: f64
+    has_front: bool
+    front: f64
+}
+
+priv fn empty_row(z: i64) -> RowDiff {
+    RowDiff {
+        z,
+        has_half: false, half: 0.0,
+        has_arm_out: false, arm_out: 0.0,
+        has_arm_in: false, arm_in: 0.0,
+        has_leg_out: false, leg_out: 0.0,
+        has_leg_in: false, leg_in: 0.0,
+        has_back: false, back: 0.0,
+        has_front: false, front: 0.0,
+    }
+}
+
+priv fn parse_runs(v: view std.json.Value) -> Vec<(f64, f64)> fails { fitcli.CliError } {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..v.len() {
+        let p = v.at_view(i) ?? fail fitcli.CliError { msg: "bad run" }
+        let a = (p.at_view(0) ?? fail fitcli.CliError { msg: "bad run[0]" }).as_f64() ?? fail fitcli.CliError { msg: "run[0] not num" }
+        let b = (p.at_view(1) ?? fail fitcli.CliError { msg: "bad run[1]" }).as_f64() ?? fail fitcli.CliError { msg: "run[1] not num" }
+        if b - a > 1.2 { out.push((a, b)) }
+    }
+    out
+}
+
+priv fn run_mid(r: [(f64, f64)]) -> f64 {
+    let n = r.len()
+    if n == 2 || n == 4 {
+        (r[0].0 + r[n - 1].1) * 0.5
+    } else {
+        (r[n / 2].0 + r[n / 2].1) * 0.5
+    }
+}
+
+priv fn run_off(r: [(f64, f64)], m: f64, i: u64, j: u64) -> f64 {
+    let n = r.len()
+    let left = if j == 0 { m - r[i].0 } else { m - r[i].1 }
+    let ri = n - 1 - i
+    let right = if j == 0 { r[ri].1 - m } else { r[ri].0 - m }
+    (left + right) * 0.5
+}
+
+priv fn parse_fb(view_val: view std.json.Value) -> Vec<RowDiff> fails { fitcli.CliError } {
+    let out: Vec<RowDiff> = []
+    for r in 0..view_val.len() {
+        let item = view_val.at_view(r) ?? fail fitcli.CliError { msg: "bad out row" }
+        let z = (item.at_view(0) ?? fail fitcli.CliError { msg: "bad z" }).as_f64() ?? fail fitcli.CliError { msg: "z not num" }
+        let a = parse_runs(item.at_view(1) ?? fail fitcli.CliError { msg: "bad runs a" })?
+        let b = parse_runs(item.at_view(2) ?? fail fitcli.CliError { msg: "bad runs b" })?
+        let n = a.len()
+        if n != b.len() || n == 0 { continue }
+        let rd = empty_row(z.round_ties_even().to_i64())
+        if n == 1 {
+            rd.has_half = true
+            rd.half = ((a[0].1 - a[0].0) - (b[0].1 - b[0].0)) * 0.5
+        } else {
+            let c = run_mid(a)
+            let d = run_mid(b)
+            if n == 3 {
+                rd.has_half = true
+                rd.half = run_off(a, c, 1, 0) - run_off(b, d, 1, 0)
+                rd.has_arm_out = true
+                rd.arm_out = run_off(a, c, 0, 0) - run_off(b, d, 0, 0)
+                rd.has_arm_in = true
+                rd.arm_in = run_off(a, c, 0, 1) - run_off(b, d, 0, 1)
+            } else if n == 2 {
+                rd.has_leg_out = true
+                rd.leg_out = run_off(a, c, 0, 0) - run_off(b, d, 0, 0)
+                rd.has_leg_in = true
+                rd.leg_in = run_off(a, c, 0, 1) - run_off(b, d, 0, 1)
+            } else if n == 4 {
+                rd.has_arm_out = true
+                rd.arm_out = run_off(a, c, 0, 0) - run_off(b, d, 0, 0)
+                rd.has_arm_in = true
+                rd.arm_in = run_off(a, c, 0, 1) - run_off(b, d, 0, 1)
+                rd.has_leg_out = true
+                rd.leg_out = run_off(a, c, 1, 0) - run_off(b, d, 1, 0)
+                rd.has_leg_in = true
+                rd.leg_in = run_off(a, c, 1, 1) - run_off(b, d, 1, 1)
+            }
+        }
+        out.push(rd)
+    }
+    out
+}
+
+priv fn find_row(rows: [RowDiff], z: i64) -> Option<RowDiff> {
+    for i in 0..rows.len() {
+        if rows[i].z == z { return .Some(rows[i]) }
+    }
+    .None
+}
+
+priv fn mean2(ha: bool, va: f64, hb: bool, vb: f64) -> (bool, f64) {
+    if ha && hb { (true, (va + vb) * 0.5) }
+    else if ha { (true, va) }
+    else if hb { (true, vb) }
+    else { (false, 0.0) }
+}
+
+priv fn interp_nan(zs: [f64], ds: [f64], ok: [bool]) -> Vec<f64> {
+    let n = zs.len()
+    let ox: Vec<f64> = []
+    let oy: Vec<f64> = []
+    for i in 0..n { if ok[i] { ox.push(zs[i]); oy.push(ds[i]) } }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let z = zs[i]
+        if z <= ox[0] { out.push(oy[0]) }
+        else if z >= ox[ox.len() - 1] { out.push(oy[oy.len() - 1]) }
+        else {
+            let v = oy[oy.len() - 1]
+            for j in 0..(ox.len() - 1) {
+                if z <= ox[j + 1] {
+                    let t = (z - ox[j]) / (ox[j + 1] - ox[j])
+                    v = oy[j] + t * (oy[j + 1] - oy[j])
+                    break
+                }
+            }
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn interp_ramp(z: f64) -> f64 {
+    if z <= 12.0 { 0.0 }
+    else if z < 18.0 { (z - 12.0) / 6.0 }
+    else if z <= 140.0 { 1.0 }
+    else if z < 146.0 { (146.0 - z) / 6.0 }
+    else { 0.0 }
+}
+
+priv fn gauss1d_reflect(src: [f64], sigma: f64) -> Vec<f64> {
+    let n = src.len()
+    let rad = (4.0 * sigma + 0.5).to_i64()
+    let klen = (2 * rad + 1).to_u64()
+    let kern: Vec<f64> = Vec.with_capacity(klen)
+    let ksum = 0.0
+    let inv2s2 = -0.5 / (sigma * sigma)
+    for k in -rad..=rad {
+        let kf = k.to_f64()
+        let v = (kf * kf * inv2s2).exp()
+        kern.push(v)
+        ksum += v
+    }
+    for j in 0..klen { kern[j] /= ksum }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let ni = n.to_i64()
+    for i in 0..n {
+        let acc = 0.0
+        for k in -rad..=rad {
+            let idx = i.to_i64() + k
+            while idx < 0 || idx >= ni {
+                if idx < 0 { idx = -idx - 1 }
+                if idx >= ni { idx = 2 * ni - 1 - idx }
+            }
+            acc += src[idx.to_u64()] * kern[(k + rad).to_u64()]
+        }
+        out.push(acc)
+    }
+    out
+}
+
+priv fn report_metric(name: str, rows: [RowDiff], kind: u64, lo: i64, hi: i64) -> str {
+    let n: u64 = 0
+    let sum_abs = 0.0
+    let max_abs = 0.0
+    let over = ""
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.z < lo || r.z > hi { continue }
+        let (has, v) = match kind {
+            0 => (r.has_half, r.half),
+            1 => (r.has_back, r.back),
+            2 => (r.has_front, r.front),
+            3 => (r.has_arm_out, r.arm_out),
+            4 => (r.has_arm_in, r.arm_in),
+            5 => (r.has_leg_out, r.leg_out),
+            _ => (r.has_leg_in, r.leg_in),
+        }
+        if !has { continue }
+        n += 1
+        let av = v.abs()
+        sum_abs += av
+        if av > max_abs { max_abs = av }
+        if av > 0.5 {
+            if over.len() > 0 { over.push(" ") }
+            let sign = if v >= 0.0 { "+" } else { "" }
+            over.push("${r.z}:$sign${fitcli.round_dec(v, 1.0)}")
+        }
+    }
+    if n == 0 { return "" }
+    let mean = fitcli.round_dec(sum_abs / n.to_f64(), 2.0)
+    let most = fitcli.round_dec(max_abs, 2.0)
+    "$name mean $mean most $most  over .5 cm: $over\n"
+}
+
+/// Pure Blood port of fitting/tools/hd/edges.py CLI:
+/// edges <who> [write] [--work <dir>]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 1 {
+                std.sys.Stdio.eprintln("usage: edges <who> [write] [--work <dir>]")
+                return 2
+            }
+            let who = args[0]
+            let do_write = false
+            let work = "."
+            let ai: u64 = 1
+            while ai < args.len() {
+                if args[ai] == "write" { do_write = true; ai += 1 }
+                else if ai + 1 < args.len() && args[ai] == "--work" { work = args[ai + 1].clone(); ai += 2 }
+                else { ai += 1 }
+            }
+            let o_doc = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(work, "hd/${who}_out.json"))?)?
+            let fr = parse_fb(o_doc.get_view("front") ?? fail fitcli.CliError { msg: "missing front" })?
+            let br = parse_fb(o_doc.get_view("back") ?? fail fitcli.CliError { msg: "missing back" })?
+
+            let s_rows: Vec<RowDiff> = []
+            let s_val = o_doc.get_view("side") ?? fail fitcli.CliError { msg: "missing side" }
+            for i in 0..s_val.len() {
+                let item = s_val.at_view(i) ?? fail fitcli.CliError { msg: "bad side row" }
+                let z = ((item.at_view(0) ?? fail fitcli.CliError { msg: "bad z" }).as_f64() ?? 0.0).round_ties_even().to_i64()
+                let av = item.at_view(1) ?? fail fitcli.CliError { msg: "bad side a" }
+                let bv = item.at_view(2) ?? fail fitcli.CliError { msg: "bad side b" }
+                if av.len() > 0 && bv.len() > 0 {
+                    let a0 = ((av.at_view(0) ?? fail fitcli.CliError { msg: "bad" }).at_view(0) ?? fail fitcli.CliError { msg: "bad" }).as_f64() ?? 0.0
+                    let b0 = ((bv.at_view(0) ?? fail fitcli.CliError { msg: "bad" }).at_view(0) ?? fail fitcli.CliError { msg: "bad" }).as_f64() ?? 0.0
+                    let a1 = ((av.at_view(av.len() - 1) ?? fail fitcli.CliError { msg: "bad" }).at_view(1) ?? fail fitcli.CliError { msg: "bad" }).as_f64() ?? 0.0
+                    let b1 = ((bv.at_view(bv.len() - 1) ?? fail fitcli.CliError { msg: "bad" }).at_view(1) ?? fail fitcli.CliError { msg: "bad" }).as_f64() ?? 0.0
+                    let rd = empty_row(z)
+                    rd.has_back = true; rd.back = a0 - b0
+                    rd.has_front = true; rd.front = a1 - b1
+                    s_rows.push(rd)
+                }
+            }
+            // Reject side outliers > 0.9 cm from local 9-row median in (70, 130).
+            let ns = s_rows.len()
+            let drop_b: Vec<bool> = Vec.filled(ns, false)
+            let drop_f: Vec<bool> = Vec.filled(ns, false)
+            for i in 0..ns {
+                let z = s_rows[i].z
+                if z <= 70 || z >= 130 { continue }
+                let lo = if i >= 4 { i - 4 } else { 0 }
+                let hi = if i + 5 < ns { i + 5 } else { ns }
+                let wb: Vec<f64> = []
+                let wf: Vec<f64> = []
+                for j in lo..hi { wb.push(s_rows[j].back); wf.push(s_rows[j].front) }
+                let mb = fitcli.percentile_linear(mut wb, 0.5)
+                let mf = fitcli.percentile_linear(mut wf, 0.5)
+                if (s_rows[i].back - mb).abs() > 0.9 { drop_b[i] = true }
+                if (s_rows[i].front - mf).abs() > 0.9 { drop_f[i] = true }
+            }
+            for i in 0..ns {
+                if drop_b[i] { s_rows[i].has_back = false }
+                if drop_f[i] { s_rows[i].has_front = false }
+            }
+
+            let merged: Vec<RowDiff> = []
+            let z: i64 = 8
+            while z < 152 {
+                let f = find_row(fr, z) ?? empty_row(z)
+                let b = find_row(br, z) ?? empty_row(z)
+                let s = find_row(s_rows, z) ?? empty_row(z)
+                let (hh, hv) = mean2(f.has_half, f.half, b.has_half, b.half)
+                let (hao, vaov) = mean2(f.has_arm_out, f.arm_out, b.has_arm_out, b.arm_out)
+                let (hai, vaiv) = mean2(f.has_arm_in, f.arm_in, b.has_arm_in, b.arm_in)
+                let (hlo, vlov) = mean2(f.has_leg_out, f.leg_out, b.has_leg_out, b.leg_out)
+                let (hli, vliv) = mean2(f.has_leg_in, f.leg_in, b.has_leg_in, b.leg_in)
+                merged.push(RowDiff {
+                    z,
+                    has_half: hh, half: hv,
+                    has_arm_out: hao, arm_out: vaov,
+                    has_arm_in: hai, arm_in: vaiv,
+                    has_leg_out: hlo, leg_out: vlov,
+                    has_leg_in: hli, leg_in: vliv,
+                    has_back: s.has_back, back: s.back,
+                    has_front: s.has_front, front: s.front,
+                })
+                z += 2
+            }
+
+            std.sys.Stdio.write_out(report_metric("half    ", merged, 0, 12, 142))?
+            std.sys.Stdio.write_out(report_metric("back    ", merged, 1, 12, 142))?
+            std.sys.Stdio.write_out(report_metric("front   ", merged, 2, 12, 142))?
+            std.sys.Stdio.write_out(report_metric("arm_out ", merged, 3, 86, 150))?
+            std.sys.Stdio.write_out(report_metric("arm_in  ", merged, 4, 86, 150))?
+            std.sys.Stdio.write_out(report_metric("leg_out ", merged, 5, 12, 142))?
+            std.sys.Stdio.write_out(report_metric("leg_in  ", merged, 6, 12, 142))?
+
+            if do_write {
+                let ppath = std.path.join(work, "posture.json")
+                let pdoc = std.json.Value.parse(std.sys.Fs.read_text(ppath)?)?
+                let wp = pdoc.get_view(who) ?? fail fitcli.CliError { msg: "missing posture for $who" }
+                let new_wp = std.json.object()
+                let tnames: [str; 3] = ["wide", "back", "front"]
+                for ti in 0..3u64 {
+                    let tname = tnames[ti]
+                    let arr = wp.get_view(tname) ?? fail fitcli.CliError { msg: "missing $tname" }
+                    let zs: Vec<f64> = []
+                    let vs: Vec<f64> = []
+                    let ds: Vec<f64> = []
+                    let ok: Vec<bool> = []
+                    for i in 0..arr.len() {
+                        let pair = arr.at_view(i) ?? fail fitcli.CliError { msg: "bad pair" }
+                        let rz = (pair.at_view(0) ?? fail fitcli.CliError { msg: "bad z" }).as_f64() ?? 0.0
+                        let rv = (pair.at_view(1) ?? fail fitcli.CliError { msg: "bad v" }).as_f64() ?? 0.0
+                        zs.push(rz); vs.push(rv)
+                        let zi = rz.to_i64()
+                        let rd = find_row(merged, zi) ?? empty_row(zi)
+                        if ti == 0 {
+                            if rd.has_half { ds.push(rd.half); ok.push(true) }
+                            else if rd.has_leg_out { ds.push(rd.leg_out); ok.push(true) }
+                            else { ds.push(0.0); ok.push(false) }
+                        } else if ti == 1 {
+                            ds.push(rd.back); ok.push(rd.has_back)
+                        } else {
+                            ds.push(rd.front); ok.push(rd.has_front)
+                        }
+                    }
+                    let d = interp_nan(zs, ds, ok)
+                    for i in 0..zs.len() {
+                        if ti == 0 {
+                            let zi = zs[i].to_i64()
+                            if find_row(merged, zi) is .Some(rd) {
+                                if rd.has_leg_out && rd.has_leg_in { d[i] = (rd.leg_out + rd.leg_in) * 0.5 }
+                            }
+                            if zs[i] > 116.0 { d[i] = 0.0 }
+                        }
+                        d[i] = fitcli.clamp_f64(d[i] * interp_ramp(zs[i]), -1.5, 1.5)
+                    }
+                    let sm = gauss1d_reflect(d, 0.8)
+                    let out_rows: buf<std.json.Value> = std.buf.new()
+                    for i in 0..zs.len() {
+                        let pair: buf<std.json.Value> = std.buf.new()
+                        pair.push(std.json.Value.from_f64(zs[i]))
+                        pair.push(std.json.Value.from_f64(fitcli.round_dec(vs[i] + 0.85 * sm[i], 2.0)))
+                        out_rows.push(std.json.Value.List { items: move pair })
+                    }
+                    new_wp.push(tname, std.json.Value.List { items: move out_rows })
+                }
+                match wp {
+                    .Object { keys, values } => {
+                        for i in 0..keys.len() {
+                            let k = keys.get(i)
+                            if k != "wide" && k != "back" && k != "front" {
+                                new_wp.push(k.clone(), values.get(i).clone())
+                            }
+                        }
+                    }
+                    _ => fail fitcli.CliError { msg: "posture entry must be object" }
+                }
+                let out_doc = std.json.object()
+                match pdoc {
+                    .Object { keys, values } => {
+                        for i in 0..keys.len() {
+                            let k = keys.get(i)
+                            if k != who { out_doc.push(k.clone(), values.get(i).clone()) }
+                        }
+                    }
+                    _ => fail fitcli.CliError { msg: "posture.json must be object" }
+                }
+                out_doc.push(who, new_wp.finish())
+                std.sys.write_text(ppath, std.json.Value.encode(out_doc.finish()))?
+                std.sys.Stdio.write_out("posture.json written\n")?
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("edges error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("edges io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("edges utf8 error at $at"); 1 }
+            std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("edges json error at $at: expected $expected"); 1 }
+        }
+    }
+}

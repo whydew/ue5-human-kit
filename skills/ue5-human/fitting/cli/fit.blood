@@ -1,0 +1,275 @@
+namespace fitcli.fit
+
+priv fn valid_who(who: str) -> bool {
+    if who.len() == 0 { return false }
+    let c0 = who.byte(0)
+    if !(c0 >= 'a' && c0 <= 'z') { return false }
+    for i in 1..who.len() {
+        let c = who.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn step_name(action: str) -> Option<str> {
+    if action == "basis" { return .Some("05_basis") }
+    if action == "fit" { return .Some("20_people") }
+    if action == "build" { return .Some("33_build") }
+    if action == "pose" { return .Some("184") }
+    if action == "preview" { return .Some("preview") }
+    .None
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn copy_tree_skip_pycache(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    let opts = std.sys.CopyOptions {}
+    for entry in entries {
+        if entry.name == "__pycache__" { continue }
+        let s = std.path.join(src, entry.name)
+        let d = std.path.join(dst, entry.name)
+        if entry.kind is .Dir {
+            copy_tree_skip_pycache(s, d)?
+        } else if entry.kind is .File {
+            let _ = std.sys.Fs.copy_file_with(s, d, opts)?
+        }
+    }
+}
+
+priv fn resolve_abs(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => std.path.normalize(path) }
+}
+
+priv fn init_workshop(work_in: str, who: str, sheets_in: str, model_in: str, seg_in: str, tools_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, fitcli.CliError } {
+    if !valid_who(who) {
+        fail fitcli.CliError { msg: "Use a lowercase letter followed by lowercase letters or digits" }
+    }
+    if !is_dir(sheets_in) || !is_file(model_in) || (seg_in.len() > 0 && !is_file(seg_in)) {
+        fail fitcli.CliError { msg: "Check the drawing folder and model paths" }
+    }
+    let work = resolve_abs(work_in)
+    let tools = resolve_abs(tools_dir)
+    let flavor = std.path.host_flavor()
+    if work == tools || std.path.is_under_in(flavor, work, tools) {
+        fail fitcli.CliError { msg: "Choose a workspace outside the tools directory" }
+    }
+    if std.sys.Fs.exists(work)? {
+        fail fitcli.CliError { msg: "Workspace already exists: $work" }
+    }
+    std.sys.Fs.make_dir_all(work)?
+    copy_tree_skip_pycache(tools, work)?
+    let subdirs: [str; 12] = ["roster", "heads", "shots", "refs", "hd", "ward", "cloth", "shape", "hair", "tex", "tmp", "review"]
+    for i in 0..12 {
+        std.sys.Fs.make_dir_all(std.path.join(work, subdirs[i]))?
+    }
+    std.sys.Fs.make_dir_all(std.path.join(work, "tool"))?
+    std.sys.Fs.make_dir_all(std.path.join(work, "fits"))?
+
+    let sheets = resolve_abs(sheets_in)
+    let model = resolve_abs(model_in)
+    let seg = if seg_in.len() > 0 { resolve_abs(seg_in) } else { "" }
+    let ob = std.json.object()
+    ob.push("who", std.json.Value.Str { value: who.clone() })
+    ob.push("sheets", std.json.Value.Str { value: sheets })
+    ob.push("model", std.json.Value.Str { value: model })
+    ob.push("segmenter", std.json.Value.Str { value: seg })
+    let opts = std.json.PrettyOptions { indent: 2 }
+    let cfg = std.json.encode_pretty_with(ob.finish(), opts)
+    std.sys.write_text(std.path.join(work, "fit.json"), cfg)?
+
+    let po = std.json.object()
+    let inner = std.json.object()
+    inner.push("fwd", std.json.Value.from_i64(0))
+    po.push(who, inner.finish())
+    std.sys.write_text(std.path.join(work, "posture.json"), std.json.Value.encode(po.finish()))?
+    std.sys.write_text(std.path.join(work, "ward/none.txt"), "")?
+    std.sys.write_text(std.path.join(work, ".gitignore"), "*\n")?
+}
+
+priv fn make_env(who: str, work: str, py_exe: str, model: str, seg: str, step: str) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 7)
+    for pair in vars {
+        let k = pair.0
+        if k == "FIT_ID" || k == "FIT_WORK" || k == "FIT_PYTHON" || k == "FIT_LANDMARKER" || k == "FIT_SEGMENTER" || k == "PYTHONDONTWRITEBYTECODE" || (step.len() > 0 && k == "FIT_STEP") {
+            continue
+        }
+        out.push("$k=${pair.1}")
+    }
+    out.push("FIT_ID=$who")
+    out.push("FIT_WORK=$work")
+    out.push("FIT_PYTHON=$py_exe")
+    out.push("FIT_LANDMARKER=$model")
+    out.push("FIT_SEGMENTER=$seg")
+    out.push("PYTHONDONTWRITEBYTECODE=1")
+    if step.len() > 0 { out.push("FIT_STEP=$step") }
+    out
+}
+
+priv fn run_cmd(program: str, args: Vec<str>, cwd: str, env: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, fitcli.CliError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(env.clone()),
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } => if code != 0 { fail fitcli.CliError { msg: "command failed with exit code $code: $program" } }
+        .Signal { number } => fail fitcli.CliError { msg: "command terminated by signal $number: $program" }
+        .Unknown => fail fitcli.CliError { msg: "command failed with unknown status: $program" }
+    }
+}
+
+priv fn run_action(action: str, work_in: str, editor_in: str, project_in: str, py_exe: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, fitcli.CliError } {
+    let work = resolve_abs(work_in)
+    let cfg_text = std.sys.Fs.read_text(std.path.join(work, "fit.json"))?
+    let cfg = std.json.Value.parse(cfg_text)?
+    let who = (cfg.get_view("who") ?? fail fitcli.CliError { msg: "fit.json missing who" }).as_str() ?? fail fitcli.CliError { msg: "who not string" }
+    let sheets = (cfg.get_view("sheets") ?? fail fitcli.CliError { msg: "fit.json missing sheets" }).as_str() ?? fail fitcli.CliError { msg: "sheets not string" }
+    let model = (cfg.get_view("model") ?? fail fitcli.CliError { msg: "fit.json missing model" }).as_str() ?? fail fitcli.CliError { msg: "model not string" }
+    let seg = if cfg.get_view("segmenter") is .Some(sv) { sv.as_str() ?? "" } else { "" }
+    let ext = std.os.EXE_SUFFIX
+
+    if action == "wardrobe" {
+        let env = make_env(who, work, py_exe, model, seg, "")
+        let a1: Vec<str> = [std.path.join(work, "ward_seg.py"), who.clone(), "bald"]
+        run_cmd(py_exe, a1, work, env)?
+        let a2: Vec<str> = [std.path.join(work, "ward_seg.py"), who]
+        run_cmd(py_exe, a2, work, env)?
+        return
+    }
+    if action == "prepare" {
+        let env = make_env(who, work, py_exe, model, seg, "")
+        let a: Vec<str> = [std.path.join(work, "sheets.py"), sheets, work.clone(), who]
+        run_cmd(py_exe, a, work, env)?
+        return
+    }
+    if action == "landmarks" {
+        let env = make_env(who, work, py_exe, model, seg, "")
+        let a: Vec<str> = [std.path.join(work, "lm.py"), who]
+        run_cmd(py_exe, a, work, env)?
+        return
+    }
+    if action == "masks" {
+        if seg.len() == 0 || !is_file(seg) {
+            fail fitcli.CliError { msg: "Set segmenter in fit.json to the multiclass segmentation model" }
+        }
+        let env = make_env(who, work, py_exe, model, seg, "")
+        let a: Vec<str> = [std.path.join(work, "hd/masks.py"), who]
+        run_cmd(py_exe, a, work, env)?
+        return
+    }
+    if action == "topology" {
+        let env = make_env(who, work, py_exe, model, seg, "")
+        let exe = std.path.join(work, "topology$ext")
+        if is_file(exe) {
+            let a: Vec<str> = []
+            run_cmd(exe, a, work, env)?
+        } else {
+            let a: Vec<str> = [std.path.join(work, "topology.py")]
+            run_cmd(py_exe, a, work, env)?
+        }
+        return
+    }
+    let step = step_name(action) ?? fail fitcli.CliError { msg: "Unknown action: $action" }
+    if editor_in.len() == 0 || project_in.len() == 0 || !is_file(editor_in) || !is_file(project_in) {
+        fail fitcli.CliError { msg: "Pass --editor and --project for a private Unreal workshop" }
+    }
+    if action == "fit" {
+        let reqs: [str; 3] = ["basis.bin", "topology.npz", "refs/${who}_lm.npz"]
+        for i in 0..3 {
+            if !is_file(std.path.join(work, reqs[i])) {
+                fail fitcli.CliError { msg: "Missing ${reqs[i]}. Run landmarks, basis and topology first" }
+            }
+        }
+    }
+    let live_txt = std.path.join(work, "live.txt")
+    std.sys.write_text(live_txt, "")?
+    let live_py = std.path.join(work, "live.py").replace("\\", "/")
+    let live_log = std.path.join(work, "live.log")
+    let ed = resolve_abs(editor_in)
+    let prj = resolve_abs(project_in)
+    let env = make_env(who, work, py_exe, model, seg, step)
+    let uargs: Vec<str> = [
+        prj,
+        "-ExecCmds=py \"$live_py\"",
+        "-RenderOffscreen",
+        "-unattended",
+        "-nosplash",
+        "-abslog=$live_log",
+    ]
+    run_cmd(ed, uargs, work, env)?
+    let log = std.sys.Fs.read_text(live_txt)?
+    if !log.contains("DONE $step") {
+        fail fitcli.CliError { msg: "Editor step failed. See $live_txt" }
+    }
+}
+
+/// Port of fitting/fit.py CLI.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: fit <action> <work> [--id WHO] [--sheets DIR] [--model FILE] [--segmenter FILE] [--editor FILE] [--project FILE] [--python EXE]")
+                return 2
+            }
+            let action = args[0].clone()
+            let work = args[1].clone()
+            let who = ""
+            let sheets = ""
+            let model = ""
+            let seg = ""
+            let editor = ""
+            let project = ""
+            let py_exe = std.sys.Env.var("FIT_PYTHON") ?? "python"
+            let i: u64 = 2
+            while i < args.len() {
+                if i + 1 < args.len() {
+                    let k = args[i]
+                    let v = args[i + 1]
+                    if k == "--id" { who = v.clone(); i += 2; continue }
+                    if k == "--sheets" { sheets = v.clone(); i += 2; continue }
+                    if k == "--model" { model = v.clone(); i += 2; continue }
+                    if k == "--segmenter" { seg = v.clone(); i += 2; continue }
+                    if k == "--editor" { editor = v.clone(); i += 2; continue }
+                    if k == "--project" { project = v.clone(); i += 2; continue }
+                    if k == "--python" { py_exe = v.clone(); i += 2; continue }
+                }
+                fail fitcli.CliError { msg: "unexpected argument: ${args[i]}" }
+            }
+            let self_exe = std.sys.Process.self_path()?
+            let fit_dir = std.path.parent_in(.Windows, self_exe) catch { std.NotFound => std.path.parent(self_exe) catch { std.NotFound => "." } }
+            let tools_dir = std.path.join(fit_dir, "tools")
+            if action == "init" {
+                if who.len() == 0 || sheets.len() == 0 || model.len() == 0 {
+                    std.sys.Stdio.eprintln("init needs --id, --sheets and --model")
+                    return 2
+                }
+                init_workshop(work, who, sheets, model, seg, tools_dir)?
+            } else {
+                run_action(action, work, editor, project, py_exe)?
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("$msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("utf8 error at $at"); 1 }
+            std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("json error at $at: expected $expected"); 1 }
+        }
+    }
+}

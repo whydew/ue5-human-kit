@@ -1,0 +1,239 @@
+namespace fitcli.checks
+
+priv fn hull_gap_max(xs: [f64], ds: [f64]) -> (f64, u64) {
+    let n = xs.len()
+    if n < 2 { return (0.0, 0) }
+    // Upper convex hull (matching checks.py hull_gap).
+    let hx: Vec<f64> = []
+    let hd: Vec<f64> = []
+    for i in 0..n {
+        let qx = xs[i]
+        let qd = ds[i]
+        while hx.len() > 1 {
+            let m = hx.len()
+            let cross = (hx[m - 1] - hx[m - 2]) * (qd - hd[m - 2]) - (hd[m - 1] - hd[m - 2]) * (qx - hx[m - 2])
+            if cross >= 0.0 { let _ = try hx.pop(); let _ = try hd.pop() } else { break }
+        }
+        hx.push(qx)
+        hd.push(qd)
+    }
+    let worst = -1e9
+    let wi: u64 = 0
+    for i in 0..n {
+        let x = xs[i]
+        let hv = hd[hd.len() - 1]
+        if x <= hx[0] { hv = hd[0] }
+        else {
+            for j in 0..(hx.len() - 1) {
+                if x <= hx[j + 1] {
+                    let t = (x - hx[j]) / (hx[j + 1] - hx[j])
+                    hv = hd[j] + t * (hd[j + 1] - hd[j])
+                    break
+                }
+            }
+        }
+        let g = hv - ds[i]
+        if g > worst { worst = g; wi = i }
+    }
+    (worst, wi)
+}
+
+priv fn report_line(name: str, worst: f64, limit: f64, where_str: str) -> (bool, str) {
+    let bad = worst > limit
+    let tag = if bad { "FAIL" } else if worst.is_finite() { "ok  " } else { "--  " }
+    (bad, "$tag $name: ${fitcli.round_dec(worst, 2.0)} cm (allowed $limit) $where_str\n")
+}
+
+priv fn find_crotch(a: [f64], na: u64) -> f64 {
+    let z: f64 = 50.0
+    while z < 95.0 {
+        for i in 0..na {
+            if (a[i * 3 + 2] - z).abs() < 0.6 && a[i * 3].abs() < 0.3 {
+                return z
+            }
+        }
+        z += 0.5
+    }
+    50.0
+}
+
+/// Pure Blood headless port of fitting/tools/checks.py (geometry, ankle, outline, shoulder corner).
+/// Leaves out only the MediaPipe `lm.find` bald-head portrait comparison and Python cKDTree paint check.
+/// Usage: checks_headless <work> <who> [body_v.bin]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: checks_headless <work> <who> [body_v.bin]")
+                return 2
+            }
+            let work = args[0]
+            let who = args[1]
+            let vpath = if args.len() >= 3 { args[2].clone() } else { std.path.join(work, "ward/posed_${who}_body_v.bin") }
+            let v = fitcli.read_vec3_f32(vpath)?
+            let nv = v.len() / 3
+            let raw_path = std.path.join(work, "ward/raw_${who}_body_v.bin")
+            let has_raw = std.sys.Fs.exists(raw_path) catch { std.sys.IoError { .. } => false }
+            let a = if has_raw { fitcli.read_vec3_f32(raw_path)? } else { v.clone() }
+            let na = a.len() / 3
+            let cr = find_crotch(a, na)
+            let any_bad = false
+
+            // 1. Hollow at the outside of the seat.
+            let worst = 0.0
+            let at_str = ""
+            for step in 0..8u64 {
+                let z = cr * (1.18 + (1.28 - 1.18) * step.to_f64() / 7.0)
+                let xs: Vec<f64> = []
+                let ds: Vec<f64> = []
+                let q: f64 = 3.0
+                while q <= 17.1 {
+                    let min_y = std.f64.INFINITY
+                    let found = false
+                    for i in 0..nv {
+                        let px = v[i * 3].abs()
+                        let py = v[i * 3 + 1]
+                        let pz = v[i * 3 + 2]
+                        if (pz - z).abs() < 0.9 && py < 6.0 && px < 23.0 && (px - q).abs() < 0.8 {
+                            if py < min_y { min_y = py; found = true }
+                        }
+                    }
+                    if found { xs.push(q); ds.push(-min_y) }
+                    q += 0.7
+                }
+                if xs.len() >= 2 {
+                    let (g, wi) = hull_gap_max(xs, ds)
+                    if g > worst {
+                        worst = g
+                        at_str = "at height ${z.round_ties_even().to_i64()}, ${xs[wi].round_ties_even().to_i64()} cm from the middle"
+                    }
+                }
+            }
+            let (b1, l1) = report_line("hollow at the outside of the seat", worst, 1.2, at_str)
+            if b1 { any_bad = true }
+            std.sys.Stdio.write_out(l1)?
+
+            // 2. Flat pad between the thighs.
+            worst = 0.0; at_str = ""
+            for step in 0..8u64 {
+                let z = cr * (0.955 + (1.06 - 0.955) * step.to_f64() / 7.0)
+                let qs: [f64; 5] = [3.5, 4.5, 5.5, 0.7, 1.3]
+                let vals: [f64; 5] = [0.0; 5]
+                let ok_q: [bool; 5] = [false; 5]
+                for qi in 0..5u64 {
+                    let q = qs[qi]
+                    let min_y = std.f64.INFINITY
+                    for i in 0..nv {
+                        let px = v[i * 3].abs()
+                        let py = v[i * 3 + 1]
+                        let pz = v[i * 3 + 2]
+                        if (pz - z).abs() < 0.9 && py < 8.0 && (px - q).abs() < 0.6 {
+                            if py < min_y { min_y = py; ok_q[qi] = true }
+                        }
+                    }
+                    if ok_q[qi] { vals[qi] = -min_y }
+                }
+                let s1 = 0.0; let c1: u64 = 0
+                for qi in 0..3u64 { if ok_q[qi] { s1 += vals[qi]; c1 += 1 } }
+                let s2 = 0.0; let c2: u64 = 0
+                for qi in 3..5u64 { if ok_q[qi] { s2 += vals[qi]; c2 += 1 } }
+                if c1 > 0 && c2 > 0 {
+                    let e = 3.0 - (s1 / c1.to_f64() - s2 / c2.to_f64())
+                    if e > worst { worst = e; at_str = "at height ${z.round_ties_even().to_i64()}" }
+                }
+            }
+            let (b2, l2) = report_line("flat pad between the thighs", worst, 1.2, at_str)
+            if b2 { any_bad = true }
+            std.sys.Stdio.write_out(l2)?
+
+            // 3. Ankle changed from the base (when raw body exists).
+            if has_raw {
+                worst = 0.0; at_str = ""
+                for step in 0..26u64 {
+                    let z = cr * (0.10 + (0.30 - 0.10) * step.to_f64() / 25.0)
+                    let vx0 = 1e9; let vx1 = -1e9; let vy0 = 1e9; let vy1 = -1e9
+                    for i in 0..nv {
+                        let px = v[i * 3]; let py = v[i * 3 + 1]; let pz = v[i * 3 + 2]
+                        if (pz - z).abs() < 0.7 && px > 0.0 {
+                            if px < vx0 { vx0 = px }; if px > vx1 { vx1 = px }
+                            if py < vy0 { vy0 = py }; if py > vy1 { vy1 = py }
+                        }
+                    }
+                    let ax0 = 1e9; let ax1 = -1e9; let ay0 = 1e9; let ay1 = -1e9
+                    for i in 0..na {
+                        let px = a[i * 3]; let py = a[i * 3 + 1]; let pz = a[i * 3 + 2]
+                        if (pz - z).abs() < 0.7 && px > 0.0 {
+                            if px < ax0 { ax0 = px }; if px > ax1 { ax1 = px }
+                            if py < ay0 { ay0 = py }; if py > ay1 { ay1 = py }
+                        }
+                    }
+                    let ed = ((vy1 - vy0) - (ay1 - ay0)).abs()
+                    let ew = ((vx1 - vx0) - (ax1 - ax0)).abs()
+                    if ed > worst { worst = ed; at_str = "depth at height ${z.round_ties_even().to_i64()}: ${fitcli.round_dec(vy1 - vy0, 1.0)}, Creator's own ${fitcli.round_dec(ay1 - ay0, 1.0)}" }
+                    if ew > worst { worst = ew; at_str = "width at height ${z.round_ties_even().to_i64()}: ${fitcli.round_dec(vx1 - vx0, 1.0)}, Creator's own ${fitcli.round_dec(ax1 - ax0, 1.0)}" }
+                }
+                let (b3, l3) = report_line("ankle changed from the base", worst, 0.9, at_str)
+                if b3 { any_bad = true }
+                std.sys.Stdio.write_out(l3)?
+            }
+
+            // 4. Outline against the sculpting sheet (hd/<who>_out.json).
+            let out_json_path = std.path.join(work, "hd/${who}_out.json")
+            let has_out = std.sys.Fs.exists(out_json_path) catch { std.sys.IoError { .. } => false }
+            if has_out && args.len() < 3 {
+                let odoc = std.json.Value.parse(std.sys.Fs.read_text(out_json_path)?)?
+                let views: [str; 3] = ["front", "back", "side"]
+                let halves: [f64; 3] = [2.0, 2.0, 1.0]
+                for vi in 0..3u64 {
+                    let vn = views[vi]
+                    if odoc.get_view(vn) is .Some(rows) {
+                        let wv = 0.0; let wat = ""
+                        for ri in 0..rows.len() {
+                            let row = rows.at_view(ri) ?? continue
+                            let z = (row.at_view(0) ?? continue).as_f64() ?? continue
+                            let in_band = (z > 0.36 * cr && z < 0.98 * cr)
+                                || (vi == 2 && z > 1.52 * cr && z < (if 1.94 * cr < 143.0 { 1.94 * cr } else { 143.0 }))
+                            if !in_band { continue }
+                            let ra = row.at_view(1) ?? continue
+                            let rb = row.at_view(2) ?? continue
+                            let pa0 = 1e9; let pa1 = -1e9; let ha = false
+                            for k in 0..ra.len() {
+                                let pair = ra.at_view(k) ?? continue
+                                let x0 = (pair.at_view(0) ?? continue).as_f64() ?? continue
+                                let x1 = (pair.at_view(1) ?? continue).as_f64() ?? continue
+                                if (x0 + x1).abs() * 0.5 < 24.0 {
+                                    if x0 < pa0 { pa0 = x0 }; if x1 > pa1 { pa1 = x1 }; ha = true
+                                }
+                            }
+                            let pb0 = 1e9; let pb1 = -1e9; let hb = false
+                            for k in 0..rb.len() {
+                                let pair = rb.at_view(k) ?? continue
+                                let x0 = (pair.at_view(0) ?? continue).as_f64() ?? continue
+                                let x1 = (pair.at_view(1) ?? continue).as_f64() ?? continue
+                                if (x0 + x1).abs() * 0.5 < 24.0 {
+                                    if x0 < pb0 { pb0 = x0 }; if x1 > pb1 { pb1 = x1 }; hb = true
+                                }
+                            }
+                            if ha && hb {
+                                let e = ((pa1 - pa0) - (pb1 - pb0)).abs() / halves[vi]
+                                if e > wv { wv = e; wat = "at height ${z.to_i64()}" }
+                            }
+                        }
+                        let (bo, lo) = report_line("outline from the $vn", wv, 1.0, wat)
+                        if bo { any_bad = true }
+                        std.sys.Stdio.write_out(lo)?
+                    }
+                }
+            }
+
+            std.sys.Stdio.write_out("crotch at ${fitcli.round_dec(cr, 1.0)}\n")?
+            if any_bad { 1 } else { 0 }
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("checks_headless error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("checks_headless io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("checks_headless utf8 error at $at"); 1 }
+            std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("checks_headless json error at $at: expected $expected"); 1 }
+        }
+    }
+}

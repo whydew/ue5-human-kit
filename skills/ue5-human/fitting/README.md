@@ -85,4 +85,6 @@ Offline, hair, clothes and the measuring tools were run on one existing characte
 
 The Windows x64 build ships fitnative.dll for AVX2 processors. The Python tools load the library beside the scripts automatically. Set UE5_DISABLE_BLOOD=1 before launching Python to use the original implementations. Missing or incompatible libraries also use the fallback. Keep the Python dependencies installed for the rest of the pipeline.
 
+On Windows, use `./fit.exe` in place of `python $fit` for the workshop commands. Set `FIT_PYTHON` to the Python interpreter for the remaining integration scripts. The standalone tools also cover jawline, image cleanup, outlines, trimming, measurements and headless checks.
+
 To rebuild from this folder, run `sh native/build.sh` with Blood 0.0.25, Clang 16 or newer and a linker on PATH. Use Git Bash on Windows. On Linux, build locally before running the tools. Build before initializing a fitting workspace so it receives the library. `sh cli/build.sh` builds the stand-alone programs (`topology`, `nape`, `earmove`, `headwide`, `nosewide`); the Python script of the same name does the same without them. Hair grown with and without the library differs slightly: OpenCV's distances and Lab colours are rounded, the library's are exact.

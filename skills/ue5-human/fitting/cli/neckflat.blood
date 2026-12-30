@@ -1,0 +1,222 @@
+namespace fitcli.neckflat
+
+priv fn interp1(x: f64, xs: [f64], ys: [f64]) -> f64 {
+    let n = xs.len()
+    if x <= xs[0] { return ys[0] }
+    if x >= xs[n - 1] { return ys[n - 1] }
+    for i in 0..(n - 1) {
+        if x <= xs[i + 1] {
+            let t = (x - xs[i]) / (xs[i + 1] - xs[i])
+            return ys[i] + t * (ys[i + 1] - ys[i])
+        }
+    }
+    ys[n - 1]
+}
+
+priv fn make_hole(s: u64) -> Vec<f64> {
+    let tx: [f64; 10] = [0.0, 0.06, 0.12, 0.18, 0.24, 0.30, 0.335, 0.37, 0.41, 0.44]
+    let ty: [f64; 10] = [0.672, 0.668, 0.655, 0.645, 0.632, 0.628, 0.60, 0.625, 0.66, 0.70]
+    let out: Vec<f64> = Vec.filled(s * s, 0.0)
+    let denom = (s - 1).to_f64()
+    for x in 0..s {
+        let ax = (x.to_f64() / denom - 0.5).abs()
+        let top = interp1(ax, tx, ty)
+        let lim_y = 0.865 + (if ax > 0.3 { 0.03 } else { 0.0 })
+        if ax >= 0.43 { continue }
+        for y in 0..s {
+            let yf = y.to_f64() / denom
+            if yf > top && yf < lim_y { out[y * s + x] = 1.0 }
+        }
+    }
+    out
+}
+
+priv fn laplace_inpaint(hole: [u8], valid: [u8], img: [f64], n: u64, iters: u64) -> Vec<f64> {
+    let b: Vec<f64> = Vec.with_capacity(img.len())
+    for i in 0..img.len() { b.push(img[i]) }
+    let nxt: Vec<f64> = Vec.filled(img.len(), 0.0)
+    for _ in 0..iters {
+        for y in 0..n {
+            let yu = if y > 0 { y - 1 } else { 0 }
+            let yd = if y + 1 < n { y + 1 } else { n - 1 }
+            for x in 0..n {
+                let idx = y * n + x
+                let p = idx * 3
+                if hole[idx] == 0 {
+                    nxt[p] = b[p]
+                    nxt[p + 1] = b[p + 1]
+                    nxt[p + 2] = b[p + 2]
+                    continue
+                }
+                let xl = if x > 0 { x - 1 } else { 0 }
+                let xr = if x + 1 < n { x + 1 } else { n - 1 }
+                let i_u = yu * n + x
+                let i_d = yd * n + x
+                let i_l = y * n + xl
+                let i_r = y * n + xr
+                let wu = valid[i_u].to_f64()
+                let wd = valid[i_d].to_f64()
+                let wl = valid[i_l].to_f64()
+                let wr = valid[i_r].to_f64()
+                let ws = wu + wd + wl + wr
+                let denom = if ws > 1e-3 { ws } else { 1e-3 }
+                for c in 0..3u64 {
+                    let s = b[i_u * 3 + c] * wu + b[i_d * 3 + c] * wd + b[i_l * 3 + c] * wl + b[i_r * 3 + c] * wr
+                    nxt[p + c] = s / denom
+                }
+            }
+        }
+        for i in 0..b.len() { b[i] = nxt[i] }
+    }
+    b
+}
+
+priv fn solve_neck(q: [f64], hole_f: [f64], s: u64) -> Vec<f64> {
+    let med_c: [f64; 3] = [0.0, 0.0, 0.0]
+    let denom = (s - 1).to_f64()
+    for c in 0..3u64 {
+        let vals: Vec<f64> = []
+        for y in 0..s {
+            let yf = y.to_f64() / denom
+            if yf <= 0.88 || yf >= 0.93 { continue }
+            for x in 0..s {
+                let ax = (x.to_f64() / denom - 0.5).abs()
+                if ax < 0.25 { vals.push(q[(y * s + x) * 3 + c]) }
+            }
+        }
+        med_c[c] = fitcli.percentile_linear(mut vals, 0.5)
+    }
+    let a: Vec<f64> = Vec.with_capacity(q.len())
+    for i in 0..(s * s) {
+        if hole_f[i] > 0.5 {
+            a.push(med_c[0]); a.push(med_c[1]); a.push(med_c[2])
+        } else {
+            a.push(q[i * 3]); a.push(q[i * 3 + 1]); a.push(q[i * 3 + 2])
+        }
+    }
+    let scales_n: [u64; 4] = [64, 128, 256, 512]
+    let scales_it: [u64; 4] = [900, 900, 900, 500]
+    let prev: Vec<f64> = []
+    let prev_n: u64 = 0
+    for si in 0..4u64 {
+        let n = scales_n[si]
+        let it = scales_it[si]
+        let qi = fitcli.resize_area(q, s, s, 3, n, n)
+        let hf = fitcli.resize_area(hole_f, s, s, 1, n, n)
+        let b = if prev_n == 0 {
+            fitcli.resize_linear(a, s, s, 3, n, n)
+        } else {
+            fitcli.resize_linear(prev, prev_n, prev_n, 3, n, n)
+        }
+        let hmask: Vec<u8> = Vec.with_capacity(n * n)
+        let vmask: Vec<u8> = Vec.with_capacity(n * n)
+        let nd = (n - 1).to_f64()
+        for y in 0..n {
+            for x in 0..n {
+                let i = y * n + x
+                let is_h = hf[i] > 0.01
+                hmask.push(if is_h { 1 } else { 0 })
+                let ax = (x.to_f64() / nd - 0.5).abs()
+                let is_out = !is_h && ax >= 0.425
+                vmask.push(if is_out { 0 } else { 1 })
+                if !is_h {
+                    b[i * 3] = qi[i * 3]
+                    b[i * 3 + 1] = qi[i * 3 + 1]
+                    b[i * 3 + 2] = qi[i * 3 + 2]
+                }
+            }
+        }
+        prev = laplace_inpaint(hmask, vmask, b, n, it)
+        prev_n = n
+    }
+    prev
+}
+
+priv fn neckflat_asym(l2: [f64], n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(l2.len(), 0.0)
+    let denom = (n - 1).to_f64()
+    for y in 0..n {
+        let yf = y.to_f64() / denom
+        let ky = fitcli.smoothstep(0.06, 0.12, yf) * (1.0 - fitcli.smoothstep(0.62, 0.66, yf))
+        let m1y = fitcli.smoothstep(0.25, 0.28, yf) * (1.0 - fitcli.smoothstep(0.40, 0.43, yf))
+        let m2y = fitcli.smoothstep(0.33, 0.36, yf)
+        for x in 0..n {
+            let xf = (x.to_f64() / denom - 0.5).abs()
+            let k = ky * (1.0 - fitcli.smoothstep(0.28, 0.33, xf))
+            k = k * (1.0 - (1.0 - fitcli.smoothstep(0.25, 0.28, xf)) * m1y)
+                * (1.0 - (1.0 - fitcli.smoothstep(0.13, 0.16, xf)) * m2y)
+            let p = (y * n + x) * 3
+            let pm = (y * n + (n - 1 - x)) * 3
+            let d0 = fitcli.clamp_f64(l2[pm] - l2[p], 0.0, 0.6)
+            let d1 = fitcli.clamp_f64(l2[pm + 1] - l2[p + 1], 0.0, 0.6)
+            let d2 = fitcli.clamp_f64(l2[pm + 2] - l2[p + 2], 0.0, 0.6)
+            let dmin = if d0 < d1 { if d0 < d2 { d0 } else { d2 } } else { if d1 < d2 { d1 } else { d2 } }
+            let cap = dmin + 0.12
+            out[p] = (if d0 < cap { d0 } else { cap }) * k
+            out[p + 1] = (if d1 < cap { d1 } else { cap }) * k
+            out[p + 2] = (if d2 < cap { d2 } else { cap }) * k
+        }
+    }
+    out
+}
+
+/// Pure Blood port of fitting/tools/neckflat.py CLI:
+/// neckflat <work> <who..>
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: neckflat <work> <who..>")
+                return 2
+            }
+            let work = args[0]
+            let s: u64 = 512
+            let eps = 2e-3
+            let hole_f = make_hole(s)
+            let hole_u8: Vec<u8> = Vec.with_capacity(s * s)
+            for i in 0..(s * s) { hole_u8.push(if hole_f[i] > 0.5 { 1 } else { 0 }) }
+            let eroded = fitcli.morph_u8(hole_u8, s, s, 3, 3, false)
+            let eroded_f: Vec<f64> = Vec.with_capacity(s * s)
+            for i in 0..(s * s) { eroded_f.push(eroded[i].to_f64()) }
+            let mask_s = fitcli.gauss_blur(eroded_f, s, s, 1, 3.5)
+
+            let wi: u64 = 1
+            while wi < args.len() {
+                let who = args[wi]
+                wi += 1
+                let fpath = std.path.join(work, "tex/${who}_face_r9.png")
+                let img = fitcli.read_png(fpath)?
+                let n = img.w
+                if img.ch != 3 { fail fitcli.CliError { msg: "expected 3-channel RGB PNG: $fpath" } }
+                let lin = fitcli.img_to_lin_log(img, eps)
+                let lo = fitcli.gauss_blur(lin, n, n, 3, n.to_f64() / 200.0)
+                let lo_s = fitcli.resize_area(lo, n, n, 3, s, s)
+                let q = solve_neck(lo_s, hole_f, s)
+                let q_sm = fitcli.gauss_blur(q, s, s, 3, 2.0)
+                let big = fitcli.resize_cubic(q_sm, s, s, 3, n, n)
+                let m = fitcli.resize_linear(mask_s, s, s, 1, n, n)
+                let lo_g = fitcli.gauss_blur(lin, n, n, 3, n.to_f64() / 500.0)
+                let o: Vec<f64> = Vec.with_capacity(lin.len())
+                for i in 0..(n * n) {
+                    let mi = m[i]
+                    for c in 0..3u64 {
+                        let p = i * 3 + c
+                        let grain = fitcli.clamp_f64(lin[p] - lo_g[p], -0.12, 0.12)
+                        o.push(lin[p] * (1.0 - mi) + (big[p] + grain) * mi)
+                    }
+                }
+                let l2 = fitcli.gauss_blur(o, n, n, 3, n.to_f64() / 110.0)
+                let asym = neckflat_asym(l2, n)
+                let asym_sm = fitcli.gauss_blur(asym, n, n, 3, n.to_f64() / 200.0)
+                for i in 0..o.len() { o[i] += asym_sm[i] }
+                fitcli.write_png(fpath, fitcli.lin_log_to_img(o, n, n, 3, eps))?
+                std.sys.Stdio.write_out("neck evened $who\n")?
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("neckflat error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("neckflat io error at $path: $kind"); 1 }
+        }
+    }
+}

@@ -1,0 +1,295 @@
+namespace fitcli.sil2
+
+priv fn segs_5(row: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let in_run = false
+    let start: u64 = 0
+    for x in 0..row.len() {
+        if row[x] != 0 && !in_run { in_run = true; start = x }
+        else if row[x] == 0 && in_run {
+            in_run = false
+            if x - start > 4 { out.push((start, x)) }
+        }
+    }
+    if in_run && row.len() - start > 4 { out.push((start, row.len())) }
+    out
+}
+
+priv fn limbs_mask(img: fitcli.Image) -> Vec<u8> {
+    let w = img.w
+    let h = img.h
+    let ch = img.ch
+    let top_h = if h < 40 { h } else { 40 }
+    let side_w = if w < 6 { w } else { 6 }
+    let n_samp = top_h * w + h * side_w
+    let samples: Vec<u8> = Vec.with_capacity(n_samp * 3)
+    for y in 0..top_h {
+        for x in 0..w {
+            let p = (y * w + x) * ch
+            samples.push(img.data[p]); samples.push(img.data[p + 1]); samples.push(img.data[p + 2])
+        }
+    }
+    for y in 0..h {
+        for x in 0..side_w {
+            let p = (y * w + x) * ch
+            samples.push(img.data[p]); samples.push(img.data[p + 1]); samples.push(img.data[p + 2])
+        }
+    }
+    let bg = fitcli.median_u8_3(samples, 3, n_samp)
+    let bg_img = fitcli.Image { w: 1, h: 1, ch: 3, data: [bg[0], bg[1], bg[2]] }
+    let blab = fitcli.rgb_to_lab_u8(bg_img)
+    let b0 = blab[0].to_i32()
+    let b1 = blab[1].to_i32()
+    let b2 = blab[2].to_i32()
+    let lab = fitcli.rgb_to_lab_u8(img)
+    let raw: Vec<u8> = Vec.with_capacity(w * h)
+    for i in 0..(w * h) {
+        let p = i * 3
+        let dl = (lab[p].to_i32() - b0).abs().to_f64() * 0.7
+        let da = (lab[p + 1].to_i32() - b1).abs().to_f64() * 1.6
+        let db = (lab[p + 2].to_i32() - b2).abs().to_f64() * 1.6
+        raw.push(if dl + da + db > 24.0 { 1 } else { 0 })
+    }
+    fitcli.morph_close_u8(fitcli.morph_open_u8(raw, w, h, 3, 3), w, h, 5, 5)
+}
+
+priv fn y_bounds(m: [u8], w: u64, h: u64) -> (u64, u64) {
+    let lo = h
+    let hi: u64 = 0
+    for y in 0..h {
+        let s: u64 = 0
+        for x in 0..w { if m[y * w + x] != 0 { s += 1 } }
+        if s > 3 {
+            if y < lo { lo = y }
+            hi = y
+        }
+    }
+    (lo, hi)
+}
+
+priv fn warp_nearest(src: [u8], sw: u64, sh: u64, dw: u64, dh: u64, s: f64, tx: f64, ty: f64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(dw * dh, 0)
+    for y in 0..dh {
+        let sy = ((y.to_f64() - ty) / s).round_ties_even().to_i64()
+        if sy < 0 || sy >= sh.to_i64() { continue }
+        let srow = sy.to_u64() * sw
+        for x in 0..dw {
+            let sx = ((x.to_f64() - tx) / s).round_ties_even().to_i64()
+            if sx < 0 || sx >= sw.to_i64() { continue }
+            out[y * dw + x] = src[srow + sx.to_u64()]
+        }
+    }
+    out
+}
+
+/// Pure Blood port of fitting/tools/hd/sil2.py CLI:
+/// sil2 <who..> [--work <dir>] [--tag <tag>]
+/// Writes hd/<who>_out_{v}.png, hd/<who>_out.json, and shots/gridshape_<who>.png (preview).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 1 {
+                std.sys.Stdio.eprintln("usage: sil2 <who..> [--work <dir>] [--tag <tag>]")
+                return 2
+            }
+            let work = "."
+            let tag = "baldb"
+            let whos: Vec<str> = []
+            let ai: u64 = 0
+            while ai < args.len() {
+                if ai + 1 < args.len() && args[ai] == "--work" { work = args[ai + 1].clone(); ai += 2 }
+                else if ai + 1 < args.len() && args[ai] == "--tag" { tag = args[ai + 1].clone(); ai += 2 }
+                else { whos.push(args[ai].clone()); ai += 1 }
+            }
+            let pc = 7.51
+            for who in whos {
+                let rdoc = fitcli.parse_py_or_json(std.sys.Fs.read_text(std.path.join(work, "roster/$who.py"))?)?
+                let drawings = (rdoc.get_view("drawings") ?? fail fitcli.CliError { msg: "missing drawings" }).as_str()
+                    ?? fail fitcli.CliError { msg: "drawings not str" }
+                let sheet = fitcli.read_png("$drawings/body-bald-sculpt.png")?
+                let sw = sheet.w
+                let sh = sheet.h
+                let ms = limbs_mask(sheet)
+                let col_hi = (sh.to_f64() * 0.9).to_u64()
+                let cols: Vec<u8> = Vec.with_capacity(sw)
+                for x in 0..sw {
+                    let s: u64 = 0
+                    for y in 0..col_hi { if ms[y * sw + x] != 0 { s += 1 } }
+                    cols.push(if s > 14 { 1 } else { 0 })
+                }
+                let closed = fitcli.morph_close_u8(cols, sw, 1, 9, 1)
+                let segs = segs_5(closed)
+                // Keep 4 widest sorted left-to-right.
+                for i in 1..segs.len() {
+                    let cur = segs[i]
+                    let cw = cur.1 - cur.0
+                    let j = i
+                    while j > 0 && (segs[j - 1].1 - segs[j - 1].0) < cw {
+                        segs[j] = segs[j - 1]; j -= 1
+                    }
+                    segs[j] = cur
+                }
+                let nkeep = if segs.len() < 4 { segs.len() } else { 4 }
+                let g: Vec<(u64, u64)> = []
+                for i in 0..nkeep { g.push(segs[i]) }
+                for i in 1..g.len() {
+                    let cur = g[i]
+                    let j = i
+                    while j > 0 && g[j - 1].0 > cur.0 { g[j] = g[j - 1]; j -= 1 }
+                    g[j] = cur
+                }
+
+                let vnames: [str; 4] = ["front", "three", "side", "back"]
+                let sc = 0.0
+                let have_sc = false
+                let out_ob = std.json.object()
+                let grid_panels: Vec<fitcli.Image> = []
+                let hd_dir = std.path.join(work, "hd")
+                std.sys.Fs.make_dir_all(hd_dir)?
+
+                for vi in 0..nkeep {
+                    let vn = vnames[vi]
+                    let spath = std.path.join(work, "shots/${tag}_${who}_$vn.png")
+                    let rimg = fitcli.read_png(spath) catch { std.sys.IoError { .. } => continue, _ => ? }
+                    let rw = rimg.w
+                    let rh = rimg.h
+                    let mr = limbs_mask(rimg)
+                    let x0 = if g[vi].0 >= 8 { g[vi].0 - 8 } else { 0 }
+                    let x1 = if g[vi].1 + 8 <= sw { g[vi].1 + 8 } else { sw }
+                    let cw = x1 - x0
+                    let crop: Vec<u8> = Vec.with_capacity(cw * sh)
+                    for y in 0..sh {
+                        for x in x0..x1 { crop.push(ms[y * sw + x]) }
+                    }
+                    let (ya0, ya1) = y_bounds(crop, cw, sh)
+                    let (yr0, yr1) = y_bounds(mr, rw, rh)
+                    if !have_sc {
+                        sc = (yr1 - yr0).to_f64() / (ya1 - ya0).to_f64()
+                        have_sc = true
+                    }
+                    let qw = (cw.to_f64() * sc).to_u64()
+                    let ty = yr1.to_f64() - sc * ya1.to_f64()
+                    let q1 = warp_nearest(crop, cw, sh, qw, 1300, sc, 0.0, ty)
+                    // Center alignment median over [yr0+20, yr1-30).
+                    let r0 = yr0 + 20
+                    let r1 = if yr1 > 30 { yr1 - 30 } else { r0 }
+                    let nrows = if r1 > r0 { r1 - r0 } else { 0 }
+                    let s_lo = if vn == "side" { (nrows.to_f64() * 0.55).to_u64() } else { 0 }
+                    let s_hi = if vn == "side" { nrows } else { (nrows.to_f64() * 0.15).to_u64() }
+                    let diffs: Vec<f64> = []
+                    for ri in s_lo..s_hi {
+                        let y = r0 + ri
+                        let a_lo: i64 = -1; let a_hi: i64 = -1
+                        for x in 0..qw { if q1[y * qw + x] != 0 { if a_lo < 0 { a_lo = x.to_i64() }; a_hi = x.to_i64() } }
+                        let b_lo: i64 = -1; let b_hi: i64 = -1
+                        for x in 0..rw { if mr[y * rw + x] != 0 { if b_lo < 0 { b_lo = x.to_i64() }; b_hi = x.to_i64() } }
+                        if a_lo >= 0 && b_lo >= 0 {
+                            diffs.push((a_lo + a_hi).to_f64() * 0.5 - (b_lo + b_hi).to_f64() * 0.5)
+                        }
+                    }
+                    let d = if diffs.len() > 0 { fitcli.percentile_linear(mut diffs, 0.5) } else { 0.0 }
+                    let q = warp_nearest(q1, qw, 1300, 720, 1300, 1.0, -d, 0.0)
+
+                    let rows_json: buf<std.json.Value> = std.buf.new()
+                    let z: i64 = 4
+                    while z < 170 {
+                        let y = (650.0 - (z.to_f64() - 84.0) * pc).to_u64()
+                        let rq = segs_5(q[(y * 720)..((y + 1) * 720)])
+                        let rm = segs_5(mr[(y * rw)..((y + 1) * rw)])
+                        let ja: buf<std.json.Value> = std.buf.new()
+                        for pair in rq {
+                            let pt: buf<std.json.Value> = std.buf.new()
+                            pt.push(std.json.Value.from_f64(fitcli.round_dec((pair.0.to_f64() - 360.0) / pc, 1.0)))
+                            pt.push(std.json.Value.from_f64(fitcli.round_dec((pair.1.to_f64() - 360.0) / pc, 1.0)))
+                            ja.push(std.json.Value.List { items: move pt })
+                        }
+                        let jb: buf<std.json.Value> = std.buf.new()
+                        for pair in rm {
+                            let pt: buf<std.json.Value> = std.buf.new()
+                            pt.push(std.json.Value.from_f64(fitcli.round_dec((pair.0.to_f64() - 360.0) / pc, 1.0)))
+                            pt.push(std.json.Value.from_f64(fitcli.round_dec((pair.1.to_f64() - 360.0) / pc, 1.0)))
+                            jb.push(std.json.Value.List { items: move pt })
+                        }
+                        let row_j: buf<std.json.Value> = std.buf.new()
+                        row_j.push(std.json.Value.from_i64(z))
+                        row_j.push(std.json.Value.List { items: move ja })
+                        row_j.push(std.json.Value.List { items: move jb })
+                        rows_json.push(std.json.Value.List { items: move row_j })
+                        z += 2
+                    }
+                    out_ob.push(vn, std.json.Value.List { items: move rows_json })
+
+                    // Render RGB overlay (200 grey overlap, drawn-only RGB(230,60,60), model-only RGB(60,120,230)).
+                    let odata: Vec<u8> = Vec.with_capacity(720 * 1300 * 3)
+                    let inter: u64 = 0
+                    let uni: u64 = 0
+                    for y in 0..1300u64 {
+                        for x in 0..720u64 {
+                            let a = q[y * 720 + x] != 0
+                            let b = x < rw && mr[y * rw + x] != 0
+                            if a && b { inter += 1; uni += 1; odata.push(200); odata.push(200); odata.push(200) }
+                            else if a { uni += 1; odata.push(230); odata.push(60); odata.push(60) }
+                            else if b { uni += 1; odata.push(60); odata.push(120); odata.push(230) }
+                            else { odata.push(255); odata.push(255); odata.push(255) }
+                        }
+                    }
+                    let oimg = fitcli.Image { w: 720, h: 1300, ch: 3, data: odata }
+                    fitcli.write_png(std.path.join(hd_dir, "${who}_out_$vn.png"), oimg)?
+                    grid_panels.push(oimg)
+                    let iou = if uni > 0 { fitcli.round_dec(inter.to_f64() / uni.to_f64(), 3.0) } else { 0.0 }
+                    std.sys.Stdio.write_out("$who $vn scale ${fitcli.round_dec(sc, 3.0)} overlap $iou\n")?
+                }
+                std.sys.write_text(std.path.join(hd_dir, "${who}_out.json"), std.json.Value.encode(out_ob.finish()))?
+
+                // Preview composite PNG (10 cm grid lines; JPG was preview-only).
+                if grid_panels.len() > 0 {
+                    let np = grid_panels.len()
+                    let gw = np * 720
+                    let gdata: Vec<u8> = Vec.with_capacity(gw * 1300 * 3)
+                    for y in 0..1300u64 {
+                        for pi in 0..np {
+                            let row = y * 720 * 3
+                            for x in 0..(720 * 3) { gdata.push(grid_panels[pi].data[row + x]) }
+                        }
+                    }
+                    let zg: i64 = 0
+                    while zg < 180 {
+                        let y = (650.0 - (zg.to_f64() - 84.0) * pc).to_i64()
+                        if y >= 0 && y < 1300 {
+                            let c0: u8 = if zg % 50 == 0 { 200 } else { 150 }
+                            let c1: u8 = if zg % 50 == 0 { 30 } else { 150 }
+                            let c2: u8 = if zg % 50 == 0 { 30 } else { 150 }
+                            for x in 0..gw {
+                                let p = (y.to_u64() * gw + x) * 3
+                                gdata[p] = c0; gdata[p + 1] = c1; gdata[p + 2] = c2
+                            }
+                        }
+                        zg += 10
+                    }
+                    for pi in 0..np {
+                        let xg: i64 = -40
+                        while xg <= 40 {
+                            let x = pi.to_i64() * 720 + (360.0 + xg.to_f64() * pc).to_i64()
+                            if x >= 0 && x < gw.to_i64() {
+                                for y in 0..1300u64 {
+                                    let p = (y * gw + x.to_u64()) * 3
+                                    gdata[p] = 150; gdata[p + 1] = 150; gdata[p + 2] = 150
+                                }
+                            }
+                            xg += 10
+                        }
+                    }
+                    let shots = std.path.join(work, "shots")
+                    std.sys.Fs.make_dir_all(shots)?
+                    fitcli.write_png(std.path.join(shots, "gridshape_$who.png"), fitcli.Image { w: gw, h: 1300, ch: 3, data: gdata })?
+                }
+            }
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("sil2 error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("sil2 io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("sil2 utf8 error at $at"); 1 }
+        }
+    }
+}

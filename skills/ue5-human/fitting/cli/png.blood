@@ -1,0 +1,191 @@
+namespace fitcli
+
+/// 8-bit image buffer in row-major order, channels = 1 (grey), 3 (RGB) or 4 (RGBA).
+pub struct Image {
+    pub w: u64
+    pub h: u64
+    pub ch: u64
+    pub data: Vec<u8>
+}
+
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = (p - ai).abs()
+    let pb = (p - bi).abs()
+    let pc = (p - ci).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Decode an 8-bit non-interlaced PNG (color type 0=grey, 2=RGB, 6=RGBA) from bytes.
+/// Verifies chunk CRCs and handles all 5 PNG row filters (None, Sub, Up, Average, Paeth).
+pub fn decode_png(bytes: [u8]) -> Image fails { CliError } {
+    if bytes.len() < 8
+        || bytes[0] != 0x89 || bytes[1] != 0x50 || bytes[2] != 0x4e || bytes[3] != 0x47
+        || bytes[4] != 0x0d || bytes[5] != 0x0a || bytes[6] != 0x1a || bytes[7] != 0x0a {
+        fail CliError { msg: "not a PNG file" }
+    }
+    let pos: u64 = 8
+    let w: u64 = 0
+    let h: u64 = 0
+    let ch: u64 = 0
+    let saw_ihdr = false
+    let idat: Vec<u8> = []
+    while pos + 12 <= bytes.len() {
+        let len = read_u32_be(bytes, pos).to_u64()
+        let t0 = bytes[pos + 4]
+        let t1 = bytes[pos + 5]
+        let t2 = bytes[pos + 6]
+        let t3 = bytes[pos + 7]
+        let data_start = pos + 8
+        let data_end = data_start + len
+        if data_end + 4 > bytes.len() {
+            fail CliError { msg: "truncated PNG chunk" }
+        }
+        let want_crc = read_u32_be(bytes, data_end)
+        let got_crc = std.hash.crc32(bytes[(pos + 4)..data_end])
+        if want_crc != got_crc {
+            fail CliError { msg: "PNG chunk CRC mismatch" }
+        }
+        if t0 == 'I' && t1 == 'H' && t2 == 'D' && t3 == 'R' {
+            if len != 13 { fail CliError { msg: "invalid IHDR length" } }
+            w = read_u32_be(bytes, data_start).to_u64()
+            h = read_u32_be(bytes, data_start + 4).to_u64()
+            let bit_depth = bytes[data_start + 8]
+            let color_type = bytes[data_start + 9]
+            let comp = bytes[data_start + 10]
+            let filt = bytes[data_start + 11]
+            let interlace = bytes[data_start + 12]
+            if bit_depth != 8 || comp != 0 || filt != 0 || interlace != 0 {
+                fail CliError { msg: "unsupported PNG format (only 8-bit non-interlaced)" }
+            }
+            if color_type == 0 { ch = 1 }
+            else if color_type == 2 { ch = 3 }
+            else if color_type == 6 { ch = 4 }
+            else { fail CliError { msg: "unsupported PNG color type $color_type" } }
+            saw_ihdr = true
+        } else if t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T' {
+            for i in data_start..data_end { idat.push(bytes[i]) }
+        } else if t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D' {
+            break
+        }
+        pos = data_end + 4
+    }
+    if !saw_ihdr || w == 0 || h == 0 {
+        fail CliError { msg: "PNG missing valid IHDR" }
+    }
+    let stride = w * ch
+    let expected = h * (1 + stride)
+    let opts = std.compress.deflate.Options { max_out: expected + 1024, max_blocks: 1_000_000, size_hint: expected }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), opts) catch {
+        _ => fail CliError { msg: "PNG zlib inflate failed" }
+    }
+    if raw.len() != expected {
+        fail CliError { msg: "PNG inflated size ${raw.len()} != expected $expected" }
+    }
+    let out: Vec<u8> = Vec.filled(h * stride, 0)
+    let rv = raw.view_of()
+    for y in 0..h {
+        let row_in = y * (1 + stride)
+        let ftype = rv[row_in]
+        let row_out = y * stride
+        let prev_out = if y > 0 { (y - 1) * stride } else { 0 }
+        for x in 0..stride {
+            let filt_b = rv[row_in + 1 + x]
+            let a: u8 = if x >= ch { out[row_out + x - ch] } else { 0 }
+            let b: u8 = if y > 0 { out[prev_out + x] } else { 0 }
+            let c: u8 = if y > 0 && x >= ch { out[prev_out + x - ch] } else { 0 }
+            let val: u32 = if ftype == 0 {
+                filt_b.to_u32()
+            } else if ftype == 1 {
+                filt_b.to_u32() + a.to_u32()
+            } else if ftype == 2 {
+                filt_b.to_u32() + b.to_u32()
+            } else if ftype == 3 {
+                filt_b.to_u32() + ((a.to_u32() + b.to_u32()) >> 1)
+            } else if ftype == 4 {
+                filt_b.to_u32() + paeth(a, b, c).to_u32()
+            } else {
+                fail CliError { msg: "invalid PNG row filter $ftype" }
+            }
+            out[row_out + x] = (val & 0xff).to_u8()
+        }
+    }
+    Image { w, h, ch, data: out }
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_str(tag)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_range(crc_start, out.len()))
+    out.push_u32_be(crc)
+}
+
+/// Encode an 8-bit grey (ch=1), RGB (ch=3), or RGBA (ch=4) Image as a valid PNG.
+pub fn encode_png(img: Image) -> Vec<u8> fails { CliError } {
+    let color_type: u8 = if img.ch == 1 { 0 } else if img.ch == 3 { 2 } else if img.ch == 4 { 6 } else {
+        fail CliError { msg: "unsupported PNG channel count ${img.ch}" }
+    }
+    let stride = img.w * img.ch
+    if img.data.len() != img.h * stride {
+        fail CliError { msg: "PNG pixel buffer size mismatch" }
+    }
+    let raw = std.bytes.Bytes.with_capacity(img.h * (1 + stride))
+    let dv = img.data.view_of()
+    for y in 0..img.h {
+        raw.push_byte(0) // filter None
+        let start = y * stride
+        raw.push_bytes(dv[start..(start + stride)])
+    }
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+    let zdata = std.compress.deflate.deflate_zlib_level(raw_vec.view_of(), 1)
+
+    let out = std.bytes.Bytes.with_capacity(64 + zdata.len())
+    out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(img.w.to_u32())
+    ihdr.push_u32_be(img.h.to_u32())
+    ihdr.push_byte(8) // bit depth
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0) // compression
+    ihdr.push_byte(0) // filter
+    ihdr.push_byte(0) // interlace
+    push_chunk(mut out, "IHDR", ihdr.view_of())
+    push_chunk(mut out, "IDAT", zdata.view_of())
+    let empty: [u8; 0] = []
+    push_chunk(mut out, "IEND", empty)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn read_png(path: str) -> Image needs { std.sys.Fs } fails { std.sys.IoError, CliError } {
+    let raw = std.sys.Fs.read(path)?
+    decode_png(raw.view_of())?
+}
+
+pub fn write_png(path: str, img: Image) needs { std.sys.Fs } fails { std.sys.IoError, CliError } {
+    let encoded = encode_png(img)?
+    std.sys.Fs.write(path, encoded)?
+}
+
+/// Convert RGB <-> BGR in place for 3-channel (or 4-channel keeping alpha) images.
+pub fn swap_rb(mut img: Image) {
+    if img.ch < 3 { return }
+    let n = img.w * img.h
+    for i in 0..n {
+        let p = i * img.ch
+        let tmp = img.data[p]
+        img.data[p] = img.data[p + 2]
+        img.data[p + 2] = tmp
+    }
+}
