@@ -30,9 +30,9 @@ For a request to fit MetaHuman geometry to approved drawings, follow [the experi
 
 ## Make a person
 
-1. **Settle who it is.** Age, build, clothes, and at least three things that set them apart from the people already in `humans/`. If the user's references disagree, ask which one rules what. If they want a real person or a known character, take the type (long nose, moustache, lined face) and make someone new. Done when the file's first lines describe them.
+1. **Settle who it is.** Age, build, clothes, and at least three things that set them apart from the people already in `humans/`. If the user's references disagree, ask which one rules what. For a requested likeness, match the person's features to the supplied references. If they want a known fictional character, take the type (long nose, moustache, lined face) and make someone new. Done when the file's first lines describe them.
 
-   If the user asks for a turnaround first, use `$ue5-portrait` when installed. If they already have approved drawings, start there. Describe the fictional character in the person file and leave source photos and paths out.
+   If the user asks for a turnaround first, use `$ue5-portrait` when installed. If they already have approved drawings, start there. Describe the subject in the person file.
 
 2. **Start the file: `human.py new`.** Pick the preset nearest in bone structure and descent; hair, beard and skin all change later. `people/meta/` holds six finished people to learn from.
 
@@ -52,7 +52,7 @@ For a request to fit MetaHuman geometry to approved drawings, follow [the experi
 
 8. **Have it reviewed** by an agent that did not build it, in a fresh context. Give it REVIEW.md, the pictures and clips, the person file's first lines and anything the user decided. Give it no earlier findings, scores or hopes. Check each fault it reports against the picture before you act. If you cannot start another agent, go through REVIEW.md once more, back to front, and tell the user that nobody independent has looked. Stop when a review finds nothing you can confirm, or after three rounds.
 
-9. **Show the user** the stills and the walking and running clips, the triangle count, what is still weak and what you did not test. Point to `CREDITS.md`: CC BY makers have to be named wherever the character ships.
+9. **Show the user** the stills and the walking and running clips, the triangle count, what is still weak and what you did not test. Point to `CREDITS.md`.
 
 ## Change a person
 

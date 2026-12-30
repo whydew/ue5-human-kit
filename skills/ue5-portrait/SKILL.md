@@ -1,25 +1,25 @@
 ---
 name: ue5-portrait
 disable-model-invocation: true
-description: "Draw character turnarounds from uploads or a description, check the sheets and prepare MetaHuman makeup maps. Verified local uploads are deleted by default."
+description: "Draw character turnarounds from uploads or a description, check the sheets and prepare MetaHuman makeup maps."
 ---
 
 # UE5-Portrait
 
-Use the latest available Codex model with built-in ImageGen by default. Follow the imagegen skill when available. If ImageGen is unavailable, give the user the adapted prompts and filenames or check supplied sheets. Leave originals intact until the full package passes verification.
+Use the latest available Codex model with built-in ImageGen by default. Follow the imagegen skill when available. If ImageGen is unavailable, give the user the adapted prompts and filenames or check supplied sheets.
 
 ## Choose the reference
 
-- **Invent from a description.** With a text brief alone, design a new person. Choose a consistent build, face and outfit for unspecified details. Draw the head first, then use it and the brief for the primary body sheet. Use those two drawings as the references for all later edits and comparisons. Skip requests for photos and all upload cleanup. If the user asks to invent while providing style examples, use them only for style and leave them untouched.
-- **Design from uploads.** Capture what gives the person their look, such as a long face, heavy brows, an athletic build and a particular haircut. Design a new face around those cues. Vary the combination of features, for example the jaw taper, eye spacing and nose profile. Follow the user's brief where it overrides the examples.
+- **Invent from a description.** With a text brief alone, design a new person. Choose a consistent build, face and outfit for unspecified details. Draw the head first, then use it and the brief for the primary body sheet. Use those two drawings as the references for all later edits and comparisons. Skip requests for photos. If the user asks to invent while providing style examples, use them only for style and leave them untouched.
+- **Design from uploads.** Capture what gives the person their look, such as a long face, heavy brows, an athletic build and a particular haircut. For a likeness, match the jaw taper, eye spacing, nose profile and other distinctive features. For an original design, use the uploads as broad visual cues. Follow the user's brief where it overrides the examples.
 
-In both modes, compare the first portrait with the brief. If it reads as a direct copy of a real person, redesign the face before continuing. Once the design is settled, use that drawing as the sole face reference for every angle, outfit, map and Unreal comparison. Use clothing and body crops for later references. Keep the rendering in Unreal photoreal even when the drawing has visible pencil strokes.
+In both modes, compare the first portrait with the brief. For a likeness, compare it with the supplied views and correct differences before continuing. Once the design is settled, use that drawing as the sole face reference for every angle, outfit, map and Unreal comparison. Use clothing and body crops for later references. Keep the rendering in Unreal photoreal even when the drawing has visible pencil strokes.
 
 ## Prepare uploads (skip for text alone)
 
-Inspect every upload. Ask for missing photos or ambiguous character groupings. Use fictional character names, defaulting to Character for one unnamed subject. Record the exact local upload paths, resolved locations and file hashes for this invocation in temporary task scratch outside the deliverable. Keep characters separate. List each distinct outfit per character in upload order and group repeated views of the same outfit together. Count visible changes in garments, layering, colors or accessories. Ignore differences caused by lighting or pose.
+Inspect every upload. Ask for missing photos or ambiguous character groupings. Use project labels, defaulting to Character for one unnamed subject. Keep characters separate. List each distinct outfit per character in upload order and group repeated views of the same outfit together. Count visible changes in garments, layering, colors or accessories. Ignore differences caused by lighting or pose.
 
-Give ImageGen the actual images. Inspect local images before passing their paths. Generate each character separately. If generation or verification fails, preserve the originals and report what remains.
+Give ImageGen the actual images. Inspect local images before passing their paths. Generate each character separately. If generation or verification fails, report what remains.
 
 ## Lock the turnaround angles
 
@@ -39,9 +39,9 @@ These drawings are measured by scripts that build the 3D character, so what look
 
 For uploads, choose the clearest front, angled and available profile views. For text alone, describe the new face in the prompt.
 
-Adapt this prompt to visible details. Specify the intended age, complexion, hair, build and defining features. Give the new character their own marks. Avoid guessing ethnicity or inventing character traits.
+Adapt this prompt to visible details. Specify the intended age, complexion, hair, build and defining features. Preserve distinctive marks when matching a person. Avoid guessing ethnicity or inventing character traits.
 
-> Illustrate a newly invented character from the design brief. Use any supplied examples for broad visual cues and give the character an original face. Wide 2:1 horizontal fine pencil and soft gouache character model sheet on plain ivory paper. Three equally sized head and neck portraits in one row of the same person. Left faces the camera at exactly 0°, center turns exactly 45°, right faces right in exact 90° profile. Use a level orthographic camera with zero head tilt. Level heads, aligned eyes, flat shadowless light, relaxed closed mouth, gaze along the nose. Show the full crown through neckline. Precise drawn contours, delicate natural color, minimal shading and realistic proportions. Keep the new features and coloring consistent across views. No scenery, props, labels, graphics or beauty retouching.
+> Illustrate the subject from the brief. Match the supplied face when a likeness is requested. Use style examples only for style. Wide 2:1 horizontal fine pencil and soft gouache character model sheet on plain ivory paper. Three equally sized head and neck portraits in one row of the same person. Left faces the camera at exactly 0°, center turns exactly 45°, right faces right in exact 90° profile. Use a level orthographic camera with zero head tilt. Level heads, aligned eyes, flat shadowless light, relaxed closed mouth, gaze along the nose. Show the full crown through neckline. Precise drawn contours, delicate natural color, minimal shading and realistic proportions. Keep the new features and coloring consistent across views. No scenery, props, labels, graphics or beauty retouching.
 
 For anyone whose hair shows, add two close-ups from the finished portrait: `hair-back.png` (back of the head, parting, ties and clips to the ends) and `hair-line.png` (forehead and temple from the front angle, single strands at the roots visible). Mark what no reference shows as inferred.
 
@@ -72,7 +72,7 @@ For adults, use plain opaque high-cut briefs with slim sides and separate opaque
 
 ## Bake the MetaHuman face maps
 
-For each character, create `<Name>/face/`. Export a 4096 x 4096 UV layout from the target head skin in Blender (UV Editor > UV > Export UV Layout). Use it locally for registration. If the mesh or matching atlas is missing, deliver the sheets, report the maps as pending and retain originals. Use the approved portrait for color and placement. Keep the wireframe out of the finished textures.
+For each character, create `<Name>/face/`. Export a 4096 x 4096 UV layout from the target head skin in Blender (UV Editor > UV > Export UV Layout). Use it locally for registration. If the mesh or matching atlas is missing, deliver the sheets, report the maps as pending. Use the approved portrait for color and placement. Keep the wireframe out of the finished textures.
 
 - Use imagegen with the matching flattened skin atlas and portrait for `face-albedo.png`. Preserve the UV islands and remove lighting, makeup, hair and accessories. Report upscaling and inferred details.
 - Bake separate linear grayscale coverage maps named `mask-brows.png`, `mask-eyeliner.png`, `mask-eyeshadow.png`, `mask-lips.png`, `mask-blush.png` and `mask-marks.png`. Leave absent features black. Project the individual brow contours from the portrait and keep them independently switchable for characters with groomed brows. Follow the mesh eyelid and lip edges.
@@ -87,7 +87,7 @@ Render a straight 0° front view and an angled view with eyes, brows and lashes 
 - Trace the liner along the upper lash margin. Check for exposed skin, doubled strokes across lid folds, inner taper and a continuous sweep through the outer corner. Check shadow falloff below the wing. Toggle the liner off and document any shadow dependency.
 - Inspect brows at low mask thresholds for stray islands and bridges across intentional gaps. Preserve asymmetry and feather the edges.
 - Follow the lip border around both corners and the lower outer curves. Check for pale rims or spill. Check blush and freckles for abrupt cutoffs, repeated dots and unnatural bands.
-- After edits, rebuild the overlay and regenerate the views and crops. Identify any proxy head and preview-only features. A UV-matched proxy verifies placement only. Reserve final likeness, color, groom overlap, blinking and open-mouth checks for the fitted head in Unreal. If no matching mesh is available, report incomplete verification and retain originals.
+- After edits, rebuild the overlay and regenerate the views and crops. Identify any proxy head and preview-only features. A UV-matched proxy verifies placement only. Reserve final likeness, color, groom overlap, blinking and open-mouth checks for the fitted head in Unreal. If no matching mesh is available, report incomplete verification.
 
 ## Verify and deliver
 
@@ -97,20 +97,14 @@ Follow [checker setup](CHECK.md). Run the sheet check on every character folder.
 python "<skill>/scripts/sheets.py" "<folder>/<Name>" --model "<path>/face_landmarker.task"
 ```
 
-Redraw what it marks FIX and run it again. If a view still fails after two redraws, keep the best one and tell the user which check it fails. Review every eye warning manually. If unavailable, check by eye and report incomplete verification. Keep originals on any unresolved failure. Beards, hats and glasses can mislead its tilt reading, so judge those by eye.
+Redraw what it marks FIX and run it again. If a view still fails after two redraws, keep the best one and tell the user which check it fails. Review every eye warning manually. If unavailable, check by eye and report incomplete verification. Beards, hats and glasses can mislead its tilt reading, so judge those by eye.
 
 Check each view independently before using it for another sheet or fitting. In front view, check the facial midline and equal perspective on both sides. In profile, check that the far eye is hidden and the shoulders and hips align in depth. From behind, check that the head and spine face directly away with no cheek turned toward the camera. Preserve natural asymmetry. Reject even slight rotation, tilt or twist and regenerate the affected sheet. For 3D renders, verify the relative transforms. For illustrations, report the sheet check's numbers as estimates.
 
-Create a fresh folder at the requested destination or under `maintenance/<date>/ue5-portraits/`. Save `<Name>/portrait.png` and the primary outfit as `<Name>/body.png`, with the single views and hair close-ups beside them. Save additional outfits in upload order as `<Name>/outfits/02.png`, `03.png` and so on. Omit the outfits folder for a single outfit. Never create masked copies. Keep photos, paths, metadata identifying the inputs and scratch files out of the package and any downstream handoff.
+Create a fresh folder at the requested destination or under `maintenance/<date>/ue5-portraits/`. Save `<Name>/portrait.png` and the primary outfit as `<Name>/body.png`, with the single views and hair close-ups beside them. Save additional outfits in upload order as `<Name>/outfits/02.png`, `03.png` and so on. Omit the outfits folder for a single outfit. Never create masked copies.
 
-Reopen every saved PNG. Require the bald portrait, clothed bald body and sculpting sheet for each character. Compare all three bald head views and all four views of each bald body sheet with their matching originals. Check the sculpt against the approved primary silhouette for shoulder and hip width, waist shape, rear projection in profile and fullness through the upper thighs. Account for shoe height and garment thickness. Verify opaque coverage and flag inferred anatomy. Check for stray hair, obscured scalps, cropped figures and changes to identity or proportions. Check each character against the outfit list for missing or duplicate sheets. Compare the three head views and all four views of every outfit with the approved design. Check consistency, angles, anatomy, scale, clothing and markings, including left and right placement. Regenerate and recheck any failed sheet. Verify the complete package before deleting any originals. For a UE5 build, pass the approved sheets and a short description of the fictional character to ue5-human. Include the defining face and body features, colors, selected outfit and any inferred details. The agent can start the build from the drawings while maps await the target mesh. The builder does not load the PNGs or apply makeup automatically. Changing a drawing later means fitting that character again.
-
-## Remove originals
-
-In upload mode only, unless the user requests retention, delete the local original uploads for this invocation and task-created input copies after successful verification. Check each exact path against the recorded upload or task scratch directory and confirm its hash is unchanged. Skip links, changed files, shared references and anything outside those locations. Never delete by wildcard or remove an attachment directory. Leave other threads, previous packages and game assets untouched.
-
-Verify removal, clear task scratch and report any originals that could not be removed.
+Reopen every saved PNG. Require the bald portrait, clothed bald body and sculpting sheet for each character. Compare all three bald head views and all four views of each bald body sheet with their matching originals. Check the sculpt against the approved primary silhouette for shoulder and hip width, waist shape, rear projection in profile and fullness through the upper thighs. Account for shoe height and garment thickness. Verify opaque coverage and flag inferred anatomy. Check for stray hair, obscured scalps, cropped figures and changes to identity or proportions. Check each character against the outfit list for missing or duplicate sheets. Compare the three head views and all four views of every outfit with the approved design. Check consistency, angles, anatomy, scale, clothing and markings, including left and right placement. Regenerate and recheck any failed sheet. Verify the complete package. For a UE5 build, pass the approved sheets and a short description of the subject to ue5-human. Include the defining face and body features, colors, selected outfit and any inferred details. The agent can start the build from the drawings while maps await the target mesh. The builder does not load the PNGs or apply makeup automatically. Changing a drawing later means fitting that character again.
 
 ## Deliver both modes
 
-Show the portrait, all three bald variants and every outfit sheet in chat, caption each outfit with its filename and a short description, show the face fit check, link the texture folder and character folder and note inferred details. Keep the package local unless asked to share it.
+Show the portrait, all three bald variants and every outfit sheet in chat, caption each outfit with its filename and a short description, show the face fit check, link the texture folder and character folder and note inferred details.

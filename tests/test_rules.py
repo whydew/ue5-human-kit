@@ -481,20 +481,30 @@ def test_an_archive_cannot_write_outside_its_folder(tmp_path, name):
 
 
 @pytest.mark.parametrize("licence", ("CC Attribution-NonCommercial", "CC Attribution-NoDerivs", "Free Standard", "none"))
-def test_a_licence_that_forbids_a_changed_copy_is_refused(tmp_path, monkeypatch, licence):
+def test_fetch_records_the_supplied_licence(tmp_path, monkeypatch, licence):
     monkeypatch.setattr(human, "ask", lambda *a: dict(name="n", license=dict(label=licence), viewerUrl="u", user=dict(displayName="d")))
-    with pytest.raises(SystemExit, match="licence"):
-        human.fetch(dict(assets=str(tmp_path)), "a1" * 16, "x.zip")
+    archive = tmp_path / "model.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("scene.gltf", "{}")
+        z.writestr("textures/baseColor.png", b"color")
+    uid = "a1" * 16
+    human.fetch(dict(assets=str(tmp_path)), uid, str(archive))
+    assert json.loads((tmp_path / "sources" / uid / "source.json").read_text())["licence"] == licence
 
 
-@pytest.mark.parametrize("licence, author, fine", (("CC-BY", "Ann", True), ("CC BY 4.0", "Ann", True), ("CC_by", "Ann", True), ("CC0", "", True), ("CC-BY", "", False), ("CC-BY", "unknown", False), ("CC-BY-NC", "Ann", False), ("CC BY-ND", "Ann", False), ("AGPL3", "Ann", False), ("", "Ann", False)))
-def test_credits_pass_only_free_pieces_with_a_maker(tmp_path, licence, author, fine):
+@pytest.mark.parametrize("licence, author", (("CC-BY", "Ann"), ("CC BY 4.0", "Ann"), ("CC_by", "Ann"), ("CC0", ""), ("CC-BY", ""), ("CC-BY", "unknown"), ("CC-BY-NC", "Ann"), ("CC BY-ND", "Ann"), ("AGPL3", "Ann"), ("", "Ann")))
+def test_credits_preserve_available_metadata(tmp_path, licence, author, capsys):
     os.makedirs(tmp_path / "sources" / "s"), os.makedirs(tmp_path / "packs" / "p" / "packs"), os.makedirs(tmp_path / "ict")
     (tmp_path / "ict" / "CREDITS.md").write_text("# Credits\n* Kit Maker\n"), (tmp_path / "ict" / "LICENSE").write_text("MIT License")
     (tmp_path / "sources" / "s" / "source.json").write_text(json.dumps(dict(name="N", author="Head Maker", licence="CC Attribution", url="http://u")))
     (tmp_path / "packs" / "p" / "packs" / "p.json").write_text(json.dumps(dict(x_shirt=dict(author=author, license=licence, source="http://s"))))
     lines, lacking = human.open_credits(dict(assets=str(tmp_path)), dict(source="s", packs=[("p", "x_shirt"), ("p", "y_shoes")]))
-    assert "Head Maker" in "".join(lines) and "p/y_shoes" in lacking and ("p/x_shirt" not in lacking) == fine and (author in "".join(lines) or not fine)
+    text = "\n".join(lines)
+    assert "Head Maker" in text and (licence or "unspecified") in text and (author or "unknown") in text
+    assert "p/y_shoes" in lacking
+    assert ("p/x_shirt" in lacking) == (not licence or author in ("", "unknown"))
+    human.report_missing_credits(lacking)
+    assert "p/y_shoes" in capsys.readouterr().out
 
 
 def test_what_is_the_same_already_is_not_taken_for_a_change(tmp_path):

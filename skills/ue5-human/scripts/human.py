@@ -45,7 +45,7 @@ SETTINGS = os.path.join(HUMANS, "settings.json")
 PACKS = [f"https://{h}.makehumancommunity.org/asset_packs/{{0}}/{{0}}_{{1}}.zip" for h in ("files", "files1", "files2")]
 KINDS = {"makehuman_system_assets": "cc0", "shirts01": "cc0", "shirts02": "ccby", "shirts03": "ccby", "pants01": "cc0", "pants02": "ccby", "shoes01": "cc0", "shoes02": "ccby", "shoes03": "ccby",
          "glasses01": "cc0", "glasses02": "ccby", "hats01": "cc0", "hats03": "cc-by", "equipment03": "cc-by"}
-FREE = {"CC Attribution": "CC BY 4.0", "CC0 Public Domain": "CC0"}
+LICENCE_NAMES = {"CC Attribution": "CC BY 4.0", "CC0 Public Domain": "CC0"}
 SKELETON = "Characters/Mannequins/Meshes/SK_Mannequin.uasset"
 WALK = "Characters/Mannequins/Anims/Unarmed/Walk/MF_Unarmed_Walk_Fwd.uasset"    # older engines have none
 FACEKIT = "https://codeload.github.com/USC-ICT/ICT-FaceKit/zip/da5f95a607f5e6b37755b38d3385d7f2853732e5"    # one state of it: its points are counted on
@@ -468,14 +468,12 @@ def ask(path, token=None):
 
 
 def fetch(have, uid, archive=None):
-    """A source model with a note of who made it. Only licences that allow a changed copy in a game."""
+    """A source model with a note of who made it."""
     to = os.path.join(have["assets"], "sources", uid)
     if os.path.exists(os.path.join(to, "source.json")):
         return
     about = ask("models/" + uid)
     licence = (about.get("license") or {}).get("label", "none")
-    if licence not in FREE:
-        stop(f"{about['name']}: its licence is {licence}. Only CC BY and CC0 may be changed and shipped; pick another model")
     if not archive:
         token = os.environ.get("SKETCHFAB_TOKEN")
         if not token and os.path.isfile(have.get("token_file", "")):
@@ -637,7 +635,7 @@ def new(o):
             uid = model_id(o.model)
             fetch(have, uid, o.zip)
             about = load(os.path.join(have["assets"], "sources", uid, "source.json"))
-            skin = f'# The skin: "{about["name"]}" by {about["author"]}, {FREE[about["licence"]]}.\nsource = "{uid}"'.replace('"""', "'")
+            skin = f'# The skin: "{about["name"]}" by {about["author"]}, {LICENCE_NAMES.get(about["licence"], about["licence"])}.\nsource = "{uid}"'.replace('"""', "'")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(OPEN.format(who=o.who, skin=skin))
         print("wrote", path)
@@ -749,7 +747,7 @@ def open_credits(have, spec):
     head = [f"- Head, eyes, teeth and expressions: [ICT-FaceKit](https://github.com/USC-ICT/ICT-FaceKit), USC Institute for Creative Technologies, MIT, reshaped. By {', '.join(makers)}"]
     if spec.get("source"):
         s = load(os.path.join(have["assets"], "sources", spec["source"], "source.json"))
-        head.append(f"- Skin of the head: from [{s['name']}]({s['url']}) by {s['author']}, {FREE.get(s['licence'], s['licence'])}, cleaned and repainted")
+        head.append(f"- Skin of the head: from [{s['name']}]({s['url']}) by {s['author']}, {LICENCE_NAMES.get(s['licence'], s['licence'])}, cleaned and repainted")
     return [*head, "- Body and base mesh: [MakeHuman](http://www.makehumancommunity.org), CC0", *lines, "", "ICT-FaceKit's licence:", "", *("> " + l if l.strip() else ">" for l in licence.splitlines())], lacking
 
 
@@ -759,22 +757,23 @@ def pieces(have, wants):
     for pack, piece in wants:
         notes = [load(f) for f in glob.glob(os.path.join(have["assets"], "packs", pack, "packs", "*.json"))]
         a = next((n[piece] for n in notes if piece in n), None)
-        free = re.fullmatch(r"CC[ _-]*(0|BY)[ \d.]*", (a or {}).get("license") or "", re.I)    # not NC, ND or SA
-        author = (a or {}).get("author")
-        if not free or free[1] != "0" and author in (None, "", "unknown"):    # CC0 asks for no name
+        info = a or {}
+        author = info.get("author") or "unknown"
+        licence = info.get("license") or "unspecified"
+        if author == "unknown" or licence == "unspecified":
             lacking.append(f"{pack}/{piece}")
-            continue
-        lines.append(f"- {piece.split('_', 1)[-1].replace('_', ' ')}: by [{author or 'an unnamed maker'}]({a.get('source') or 'http://www.makehumancommunity.org'}), {re.sub('[_-]', ' ', a['license'])}, altered to fit")
+        lines.append(f"- {piece.split('_', 1)[-1].replace('_', ' ')}: by [{author}]({info.get('source') or 'http://www.makehumancommunity.org'}), {licence}, altered to fit")
     return lines, lacking
 
 
 def write_credits(out, who, lines):
     with open(os.path.join(out, "CREDITS.md"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"# Credits for {who}\n\nKeep these with anything you ship.\n\n" + "\n".join(lines) + "\n")
+        f.write(f"# Credits for {who}\n\n" + "\n".join(lines) + "\n")
 
 
-def credited(lacking):
-    return dict(what="credits", ok=not lacking, says="every maker is named in CREDITS.md" if not lacking else "no free licence or no maker known for " + ", ".join(lacking))
+def report_missing_credits(lacking):
+    if lacking:
+        print("Incomplete credit metadata for " + ", ".join(lacking))
 
 
 def verdict(found):
@@ -968,7 +967,8 @@ def check_meta(o, have, path):
     lines, lacking = pieces(have, [p for p in spec["packs"] if p[0] != "system"])
     write_credits(out, o.who, [f"- Face, body and hair: a MetaHuman made with Epic Games' MetaHuman Creator from the preset {spec['preset']}, under the [Unreal Engine licence](https://www.unrealengine.com/eula)", *lines])
     fit = os.path.join(out, o.who + "_fit.json")
-    found = [*judged(o.who, spec, quality, load(os.path.join(out, o.who + "_unreal.json")), load(fit) if os.path.exists(fit) else None), credited(lacking)]
+    found = [*judged(o.who, spec, quality, load(os.path.join(out, o.who + "_unreal.json")), load(fit) if os.path.exists(fit) else None)]
+    report_missing_credits(lacking)
     save(os.path.join(out, "measured.json"), found)
     save(done, dict(was, checked=now["checked"]))
     verdict(found)
@@ -1054,7 +1054,8 @@ def check_open(o, have, path, spec):
     write_credits(out, o.who, lines)
     print("measuring")
     twice(lambda: blender(have, "measure.py", log("measure"), out, path, str(MOST["high"])), log("measure"))
-    found = [*(f for f in load(os.path.join(out, "measured.json")) if f["what"] != "triangles"), *judged_open(o.who, spec, quality, load(name("_unreal.json")), load(name("_fit.json")) if os.path.exists(name("_fit.json")) else None, in_one(have)), credited(lacking)]
+    found = [*(f for f in load(os.path.join(out, "measured.json")) if f["what"] != "triangles"), *judged_open(o.who, spec, quality, load(name("_unreal.json")), load(name("_fit.json")) if os.path.exists(name("_fit.json")) else None, in_one(have))]
+    report_missing_credits(lacking)
     if "front" in pictures:
         found.append(alike(have, o.who, pictures["front"], name("_beside.png"), name("_beside.jpg")))
     save(os.path.join(out, "measured.json"), found)
