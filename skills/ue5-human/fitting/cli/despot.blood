@@ -101,7 +101,7 @@ pub fn main() -> u8 {
                 let top = 0.17
                 let side = 0.30
                 let rp = std.path.join(work, "roster/$who.py")
-                let rtxt = std.sys.Fs.read_text(rp) catch { std.sys.IoError { .. } => "", _ => ? }
+                let rtxt = if std.sys.Fs.exists(rp)? { std.sys.Fs.read_text(rp)? } else { "" }
                 if rtxt.len() > 0 {
                     let rdoc = fitcli.parse_py_or_json(rtxt)?
                     if rdoc.get_view("despot_top") is .Some(tv) {

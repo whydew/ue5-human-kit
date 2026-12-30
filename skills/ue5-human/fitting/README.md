@@ -81,6 +81,18 @@ Facepaint, makeup, iris, despot and tattoo scripts need the matching local UVs, 
 
 Offline, hair, clothes and the measuring tools were run on one existing character's Creator exports and compared with the scripts they come from. The complete sequence from a new Creator project through a dressed preview still needs an Unreal run. Advanced corrections can require additional landmarks, captures and texture files. No character settings, meshes, images, binaries or learned models are distributed.
 
+## Standalone fitting tools
+
+Run these from the workshop with the programs copied by init. Rebuild with `sh cli/build.sh` before creating a new workspace. For an existing one, copy the updated programs from `tools/` after backing up your work.
+
+- `court <work> <who_nn> [turn_degrees] [v]` fits court shoes and tights. The turn defaults to 32 degrees. Add `v` for detailed measurements.
+- `sash <work> <who_nn>` fits a sash to the existing eight-weight Creator top in `ward/<who_nn>_top.npz` and its `_top_c.png` texture.
+- Both commands require an explicit outfit tag such as `sample_03`. Supply front, three, side and back comparison images named `sample_body_<view>.png` in `review/r5` under the workspace, or set `FIT_REVIEW` to a different relative folder. Textures use the outfit tag. Run one outfit at a time because previews and intermediate meshes share `tmp/`.
+- `seen <pair.png> <height_cm> [low] [high] [limit_cm] [kink_cm]` compares body outlines. `likeface <points.bin>` compares paired face landmarks (468 little-endian float32 XYZ triples per view, reference then result). Both return 1 for measurements outside tolerance.
+- `facepush <points.bin> <landmarks.bin> <heads_dir> <posture.json> <who> <yaw> <pitch> <yaw3> <pitch3> [strength] [three]` uses front and three-quarter pairs plus 468 XYZ landmarks to append a correction to the head file. Back up the head file before running.
+
+Court fitting needs prepared mesh arrays. Create `tmp/court_out` and put flat little-endian arrays in `tmp/court_in`. Use the prefixes `legs_`, `shoes_` and `ward_` (the original shoe binding). Supply `v.bin` and `p.bin` as float64 XYZ triples and `wi.bin` and `ww.bin` as eight int32 indices and eight float64 weights per point. For legs also supply `t.bin` (int32 triangle indices) and `uv.bin` (three float64 UV pairs per triangle). The resulting legs and shoes arrays use the same layout in `tmp/court_out`.
+
 ## Blood acceleration
 
 The Windows x64 build ships fitnative.dll for AVX2 processors. The Python tools load the library beside the scripts automatically. Set UE5_DISABLE_BLOOD=1 before launching Python to use the original implementations. Missing or incompatible libraries also use the fallback. Keep the Python dependencies installed for the rest of the pipeline.

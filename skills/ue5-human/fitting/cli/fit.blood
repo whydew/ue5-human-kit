@@ -1,16 +1,5 @@
 namespace fitcli.fit
 
-priv fn valid_who(who: str) -> bool {
-    if who.len() == 0 { return false }
-    let c0 = who.byte(0)
-    if !(c0 >= 'a' && c0 <= 'z') { return false }
-    for i in 1..who.len() {
-        let c = who.byte(i)
-        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
-    }
-    true
-}
-
 priv fn step_name(action: str) -> Option<str> {
     if action == "basis" { return .Some("05_basis") }
     if action == "fit" { return .Some("20_people") }
@@ -51,7 +40,7 @@ priv fn resolve_abs(path: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn init_workshop(work_in: str, who: str, sheets_in: str, model_in: str, seg_in: str, tools_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, fitcli.CliError } {
-    if !valid_who(who) {
+    if !fitcli.valid_who(who) {
         fail fitcli.CliError { msg: "Use a lowercase letter followed by lowercase letters or digits" }
     }
     if !is_dir(sheets_in) || !is_file(model_in) || (seg_in.len() > 0 && !is_file(seg_in)) {

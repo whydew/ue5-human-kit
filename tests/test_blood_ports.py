@@ -300,3 +300,35 @@ def test_cli_image_tools_png_codec(tmp_path):
     subprocess.run([str(_exe("neckflat")), str(tmp_path), "demo"], check=True)
     out_n = cv2.imread(str(tmp_path / "tex/demo_face_r9.png"), cv2.IMREAD_UNCHANGED)
     assert out_n.shape == (128, 128, 3) and out_n.dtype == np.uint8
+
+
+@pytest.mark.parametrize("tool", ["court", "sash"])
+def test_outfit_cli_paths(tmp_path, tool):
+    exe = _exe(tool)
+    if not exe.is_file():
+        pytest.skip("standalone tool not built")
+    for tag in ("x", "../a_01", "demo_1", "demo_aa"):
+        result = subprocess.run([str(exe), str(tmp_path), tag], capture_output=True, text=True)
+        assert result.returncode == 2 and "usage" in result.stderr
+    result = subprocess.run([str(exe), str(tmp_path), "sample_03"], capture_output=True,
+                            text=True, env=dict(os.environ, FIT_REVIEW="custom"))
+    assert result.returncode == 1
+    expected = "sample_03_top.npz" if tool == "sash" else "custom/sample_body_"
+    assert expected in result.stderr.replace(chr(92), "/")
+
+
+@pytest.mark.parametrize("tool", ["seen", "likeface", "facepush"])
+def test_measurement_cli_usage(tool):
+    if not _exe(tool).is_file():
+        pytest.skip("standalone tool not built")
+    result = subprocess.run([str(_exe(tool))], capture_output=True, text=True)
+    assert result.returncode == 2 and tool in result.stderr
+
+
+def test_likeface_rejects_incomplete_pairs(tmp_path):
+    if not _exe("likeface").is_file():
+        pytest.skip("standalone tool not built")
+    points = tmp_path / "points.bin"
+    points.write_bytes(bytes(468 * 12))
+    result = subprocess.run([str(_exe("likeface")), str(points)], capture_output=True, text=True)
+    assert result.returncode == 1 and "pairs" in result.stderr

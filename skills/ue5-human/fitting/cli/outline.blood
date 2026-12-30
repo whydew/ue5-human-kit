@@ -161,7 +161,7 @@ pub fn main() -> u8 {
             for who in whos {
                 let white = false
                 let rp = std.path.join(work, "roster/$who.py")
-                let rtxt = std.sys.Fs.read_text(rp) catch { std.sys.IoError { .. } => "", _ => ? }
+                let rtxt = if std.sys.Fs.exists(rp)? { std.sys.Fs.read_text(rp)? } else { "" }
                 if rtxt.len() > 0 {
                     let rdoc = fitcli.parse_py_or_json(rtxt)?
                     if rdoc.get_view("white_sheet") is .Some(wv) {

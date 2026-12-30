@@ -1,0 +1,1107 @@
+namespace fitcli.sash
+
+// Picture heights (sole of the shoe = 0) stand this much above the mesh's own heights.
+const LIFT: f64 = 5.27
+const PI: f64 = 3.14159265358979
+const ZB: f64 = 106.4
+const ZT: f64 = 111.15
+const TEX: u64 = 2048
+const THICK: f64 = 0.16
+
+// ---------------------------------------------------------------- npz
+
+struct Member { name: str, data: Vec<u8> }
+
+/// every member of an uncompressed archive as numpy.savez writes it
+priv fn read_npz(path: str) -> Vec<Member> needs { std.sys.Fs } fails { std.sys.IoError, fitcli.CliError, std.Malformed } {
+    let raw = std.sys.Fs.read(path)?
+    let b = raw.view_of()
+    let e = b.len() - 22
+    while fitcli.read_u32_le(b, e) != 0x0605_4b50 {
+        if e == 0 { fail fitcli.CliError { msg: "not an npz: $path" } }
+        e -= 1
+    }
+    let n = fitcli.read_u16_le(b, e + 10).to_u64()
+    let at = fitcli.read_u32_le(b, e + 16).to_u64()
+    let out: Vec<Member> = []
+    for _ in 0..n {
+        if fitcli.read_u16_le(b, at + 10) != 0 { fail fitcli.CliError { msg: "compressed npz: $path" } }
+        let size = fitcli.read_u32_le(b, at + 24).to_u64()
+        let nl = fitcli.read_u16_le(b, at + 28).to_u64()
+        let xl = fitcli.read_u16_le(b, at + 30).to_u64()
+        let cl = fitcli.read_u16_le(b, at + 32).to_u64()
+        let lo = fitcli.read_u32_le(b, at + 42).to_u64()
+        let name = std.text.from_utf8_slice(b[(at + 46)..(at + 46 + nl)])?
+        let d = lo + 30 + fitcli.read_u16_le(b, lo + 26).to_u64() + fitcli.read_u16_le(b, lo + 28).to_u64()
+        let data: Vec<u8> = Vec.with_capacity(size)
+        for i in d..(d + size) { data.push(b[i]) }
+        out.push(Member { name: name.clone(), data: move data })
+        at += 46 + nl + xl + cl
+    }
+    out
+}
+
+priv fn find(m: [Member], name: str) -> u64 fails { fitcli.CliError } {
+    for i in 0..m.len() { if m[i].name == name { return i } }
+    fail fitcli.CliError { msg: "npz has no $name" }
+}
+
+priv fn body_at(d: [u8]) -> u64 { 10 + fitcli.read_u16_le(d, 8).to_u64() }
+
+priv fn u64_at(d: [u8], at: u64) -> u64 {
+    fitcli.read_u32_le(d, at).to_u64() | (fitcli.read_u32_le(d, at + 4).to_u64() << 32)
+}
+
+priv fn f64s(d: [u8]) -> Vec<f64> {
+    let s = body_at(d)
+    let n = (d.len() - s) / 8
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.f64.from_bits(u64_at(d, s + i * 8))) }
+    out
+}
+
+priv fn i64s(d: [u8]) -> Vec<u64> {
+    let s = body_at(d)
+    let n = (d.len() - s) / 8
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(u64_at(d, s + i * 8)) }
+    out
+}
+
+/// the names in a numpy '<U..' array
+priv fn names(d: [u8], count: u64) -> Vec<str> fails { std.Malformed } {
+    let s = body_at(d)
+    let w = (d.len() - s) / count
+    let out: Vec<str> = []
+    for i in 0..count {
+        let t = ""
+        for k in 0..(w / 4) {
+            let c = d[s + i * w + k * 4]
+            if c == 0 { break }
+            t.push("${std.text.from_utf8_slice(d[(s + i * w + k * 4)..(s + i * w + k * 4 + 1)])?}")
+        }
+        out.push(t)
+    }
+    out
+}
+
+priv fn npy(descr: str, shape: str, payload: u64) -> std.bytes.Bytes {
+    let dict = "{'descr': '$descr', 'fortran_order': False, 'shape': $shape, }"
+    let pad = (64 - ((11 + dict.len()) % 64)) % 64
+    let out = std.bytes.Bytes.with_capacity(128 + payload)
+    out.push_byte(0x93)
+    out.push_str("NUMPY")
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_u16_le((dict.len() + pad + 1).to_u16())
+    out.push_str(dict)
+    for _ in 0..pad { out.push_byte(' ') }
+    out.push_byte('\n')
+    out
+}
+
+priv fn npy_f64(shape: str, v: [f64]) -> Vec<u8> {
+    let out = npy("<f8", shape, v.len() * 8)
+    for i in 0..v.len() { out.push_u64_le(v[i].to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn npy_i64(shape: str, v: [u64]) -> Vec<u8> {
+    let out = npy("<i8", shape, v.len() * 8)
+    for i in 0..v.len() { out.push_u64_le(v[i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_npz(path: str, m: [Member]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    let cd = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..m.len() {
+        let at = out.len().to_u32()
+        let crc = std.hash.crc32(m[i].data)
+        let size = m[i].data.len().to_u32()
+        out.push_u32_le(0x0403_4b50)
+        cd.push_u32_le(0x0201_4b50)
+        cd.push_u16_le(20)
+        for local in [true, false] {
+            let common = std.bytes.Bytes.with_capacity(32)
+            common.push_u16_le(20)
+            common.push_u16_le(0)
+            common.push_u16_le(0)
+            common.push_u16_le(0)
+            common.push_u16_le(0x0021)
+            common.push_u32_le(crc)
+            common.push_u32_le(size)
+            common.push_u32_le(size)
+            common.push_u16_le(m[i].name.len().to_u16())
+            common.push_u16_le(0)
+            let c = std.bytes.Bytes.into_vec(move common)
+            if local { out.push_bytes(c) } else { cd.push_bytes(c) }
+        }
+        out.push_str(m[i].name)
+        out.push_bytes(m[i].data)
+        cd.push_u16_le(0)
+        cd.push_u16_le(0)
+        cd.push_u16_le(0)
+        cd.push_u32_le(0)
+        cd.push_u32_le(at)
+        cd.push_str(m[i].name)
+    }
+    let start = out.len().to_u32()
+    let c = std.bytes.Bytes.into_vec(move cd)
+    out.push_bytes(c)
+    out.push_u32_le(0x0605_4b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(m.len().to_u16())
+    out.push_u16_le(m.len().to_u16())
+    out.push_u32_le(c.len().to_u32())
+    out.push_u32_le(start)
+    out.push_u16_le(0)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+// ---------------------------------------------------------------- small geometry
+
+@derive(Copy)
+struct P3 { x: f64, y: f64, z: f64 }
+
+priv fn p3(x: f64, y: f64, z: f64) -> P3 { P3 { x, y, z } }
+priv fn add(a: P3, b: P3, k: f64) -> P3 { p3(a.x + b.x * k, a.y + b.y * k, a.z + b.z * k) }
+priv fn dot(a: P3, b: P3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn cross(a: P3, b: P3) -> P3 { p3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+priv fn unit(a: P3) -> P3 {
+    let l = dot(a, a).sqrt()
+    if l < 1e-12 { p3(0.0, 1.0, 0.0) } else { p3(a.x / l, a.y / l, a.z / l) }
+}
+priv fn mix(a: P3, b: P3, t: f64) -> P3 { p3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t) }
+priv fn st(a: f64, b: f64, v: f64) -> f64 { fitcli.smoothstep(a, b, v) }
+priv fn hump(q: f64, s: f64) -> f64 { (-(q / s) * (q / s)).exp() }
+priv fn frac(i: u64, n: u64) -> f64 { i.to_f64() / (n - 1).to_f64() }
+priv fn larger(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn smaller(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+/// the larger of two, with a round corner k wide
+priv fn soft(a: f64, b: f64, k: f64) -> f64 { 0.5 * (a + b + ((a - b) * (a - b) + k * k).sqrt()) }
+
+priv fn curve(t: [f64], v: [f64], at: f64) -> f64 { fitcli.pchip_eval(t, v, fitcli.pchip_slopes(t, v), at) }
+
+// ---------------------------------------------------------------- the cloth lying below, seen from the front
+
+struct Map { nx: u64, nz: u64, y: Vec<f64> }
+const MX: f64 = -14.0
+const MZ: f64 = 80.0
+const MS: f64 = 0.1
+
+priv fn lay(mut m: Map, a: P3, b: P3, c: P3) {
+    let ux = [(a.x - MX) / MS, (b.x - MX) / MS, (c.x - MX) / MS]
+    let uz = [(a.z - MZ) / MS, (b.z - MZ) / MS, (c.z - MZ) / MS]
+    let area = (ux[1] - ux[0]) * (uz[2] - uz[0]) - (ux[2] - ux[0]) * (uz[1] - uz[0])
+    if area.abs() < 1e-12 { return }
+    let x0 = larger(smaller(ux[0], smaller(ux[1], ux[2])).ceil(), 0.0)
+    let x1 = smaller(larger(ux[0], larger(ux[1], ux[2])).floor(), (m.nx - 1).to_f64())
+    let z0 = larger(smaller(uz[0], smaller(uz[1], uz[2])).ceil(), 0.0)
+    let z1 = smaller(larger(uz[0], larger(uz[1], uz[2])).floor(), (m.nz - 1).to_f64())
+    if x1 < x0 || z1 < z0 { return }
+    for j in z0.to_u64()..(z1.to_u64() + 1) {
+        for i in x0.to_u64()..(x1.to_u64() + 1) {
+            let (px, pz) = (i.to_f64(), j.to_f64())
+            let w1 = ((px - ux[0]) * (uz[2] - uz[0]) - (ux[2] - ux[0]) * (pz - uz[0])) / area
+            let w2 = ((ux[1] - ux[0]) * (pz - uz[0]) - (px - ux[0]) * (uz[1] - uz[0])) / area
+            if w1 < -1e-9 || w2 < -1e-9 || w1 + w2 > 1.0 + 1e-9 { continue }
+            let y = a.y + (b.y - a.y) * w1 + (c.y - a.y) * w2
+            let k = j * m.nx + i
+            if y > m.y[k] { m.y[k] = y }
+        }
+    }
+}
+
+priv fn high(m: Map, x: f64, z: f64) -> f64 {
+    let fx = fitcli.clamp_f64((x - MX) / MS, 0.0, (m.nx - 2).to_f64() + 0.999)
+    let fz = fitcli.clamp_f64((z - MZ) / MS, 0.0, (m.nz - 2).to_f64() + 0.999)
+    let (i, j) = (fx.floor().to_u64(), fz.floor().to_u64())
+    let (a, b) = (fx - i.to_f64(), fz - j.to_f64())
+    let k = j * m.nx + i
+    (m.y[k] * (1.0 - a) + m.y[k + 1] * a) * (1.0 - b) + (m.y[k + m.nx] * (1.0 - a) + m.y[k + m.nx + 1] * a) * b
+}
+
+/// a taut cloth over the map: the highest within r cells, then evened
+priv fn taut(m: Map, r: i64, sigma: f64) -> Map {
+    let up: Vec<f64> = Vec.with_capacity(m.y.len())
+    for j in 0..m.nz.to_i64() {
+        for i in 0..m.nx.to_i64() {
+            let best = -99.0
+            for dj in (-r)..(r + 1) {
+                for di in (-r)..(r + 1) {
+                    let (a, b) = (fitcli.clamp_i64(i + di, 0, m.nx.to_i64() - 1), fitcli.clamp_i64(j + dj, 0, m.nz.to_i64() - 1))
+                    let v = m.y[(b * m.nx.to_i64() + a).to_u64()]
+                    if v > best { best = v }
+                }
+            }
+            up.push(best)
+        }
+    }
+    Map { nx: m.nx, nz: m.nz, y: fitcli.gauss_blur(up, m.nx, m.nz, 1, sigma) }
+}
+
+// ---------------------------------------------------------------- mesh
+
+struct Mesh { p: Vec<P3>, t: Vec<u64>, uv: Vec<f64>, part: Vec<u8> }
+
+/// a place on the texture (pixels, from the top) and the shape of the cloth it covers
+struct Tile { kind: u64, x0: f64, y0: f64, x1: f64, y1: f64, nu: u64, nw: u64, at: Vec<P3> }
+
+struct Sheet { nu: u64, nw: u64, mid: Vec<P3> }
+
+priv fn sheet_normals(s: Sheet, out: P3, probe: u64) -> Vec<P3> {
+    let n: Vec<P3> = Vec.with_capacity(s.mid.len())
+    for i in 0..s.nu {
+        for j in 0..s.nw {
+            let (i0, i1) = (if i > 0 { i - 1 } else { i }, if i + 1 < s.nu { i + 1 } else { i })
+            let (j0, j1) = (if j > 0 { j - 1 } else { j }, if j + 1 < s.nw { j + 1 } else { j })
+            let du = add(s.mid[i1 * s.nw + j], s.mid[i0 * s.nw + j], -1.0)
+            let dw = add(s.mid[i * s.nw + j1], s.mid[i * s.nw + j0], -1.0)
+            n.push(unit(cross(du, dw)))
+        }
+    }
+    if dot(n[probe], out) < 0.0 { for i in 0..n.len() { n[i] = p3(-n[i].x, -n[i].y, -n[i].z) } }
+    n
+}
+
+priv fn corner(mut m: Mesh, t: Tile, u: f64, w: f64) {
+    m.uv.push((t.x0 + (t.x1 - t.x0) * u) / TEX.to_f64())
+    m.uv.push(1.0 - (t.y0 + (t.y1 - t.y0) * w) / TEX.to_f64())
+}
+
+/// one triangle, turned so that its front looks along out; way is the mesh's own sense of front
+priv fn tri(mut m: Mesh, t: Tile, part: u8, way: f64, out: P3, v: [u64; 3], q: [(f64, f64); 3]) {
+    let n = cross(add(m.p[v[1]], m.p[v[0]], -1.0), add(m.p[v[2]], m.p[v[0]], -1.0))
+    if dot(n, n) < 1e-14 { return }
+    let ord: [u64; 3] = if dot(n, out) * way > 0.0 { [0, 1, 2] } else { [0, 2, 1] }
+    for k in ord { m.t.push(v[k]); corner(mut m, t, q[k].0, q[k].1) }
+    m.part.push(part)
+}
+
+/// cloth of two faces with round edges; its ends closed
+priv fn cloth(mut m: Mesh, s: Sheet, n: [P3], outer: Tile, inner: Tile, part: u8, way: f64) {
+    let base = m.p.len()
+    let ring = 2 * s.nw + 2
+    let nw = s.nw
+    let h = THICK * 0.5
+    for i in 0..s.nu {
+        let row = i * nw
+        for j in 0..nw { m.p.push(add(s.mid[row + j], n[row + j], if j == 0 || j + 1 == nw { h * 0.7 } else { h })) }
+        m.p.push(add(s.mid[row + nw - 1], unit(add(s.mid[row + nw - 1], s.mid[row + nw - 2], -1.0)), h * 0.6))
+        for k in 0..nw { let j = nw - 1 - k; m.p.push(add(s.mid[row + j], n[row + j], if j == 0 || j + 1 == nw { -h * 0.7 } else { -h })) }
+        m.p.push(add(s.mid[row], unit(add(s.mid[row], s.mid[row + 1], -1.0)), h * 0.6))
+    }
+    let e = 0.008
+    let l = (nw - 1).to_f64()
+    for i in 0..(s.nu - 1) {
+        let (u0, u1) = (frac(i, s.nu), frac(i + 1, s.nu))
+        for j in 0..ring {
+            let j1 = (j + 1) % ring
+            let front = j < nw || j == ring - 1
+            let (w0, w1): (f64, f64) = if j + 1 < nw { (j.to_f64() / l, (j + 1).to_f64() / l) }
+                else if j == nw - 1 { (1.0, 1.0 + e) }
+                else if j == nw { (1.0 + e, 1.0) }
+                else if j < 2 * nw { ((2 * nw - j).to_f64() / l, (2 * nw - j - 1).to_f64() / l) }
+                else if j == 2 * nw { (0.0, -e) } else { (-e, 0.0) }
+            let (a, b, c, d) = (base + i * ring + j, base + (i + 1) * ring + j, base + (i + 1) * ring + j1, base + i * ring + j1)
+            let jm = if j < nw { j } else if j == nw { nw - 1 } else if j <= 2 * nw { 2 * nw - j } else { 0 }
+            let o = n[i * nw + jm]
+            if j == nw - 1 || j == nw { o = add(s.mid[i * nw + nw - 1], s.mid[i * nw + nw - 2], -1.0) }
+            else if j >= 2 * nw { o = add(s.mid[i * nw], s.mid[i * nw + 1], -1.0) }
+            else if !front { o = p3(-o.x, -o.y, -o.z) }
+            if front { tri(mut m, outer, part, way, o, [a, b, c], [(u0, w0), (u1, w0), (u1, w1)]); tri(mut m, outer, part, way, o, [a, c, d], [(u0, w0), (u1, w1), (u0, w1)]) }
+            else { tri(mut m, inner, part, way, o, [a, b, c], [(u0, w0), (u1, w0), (u1, w1)]); tri(mut m, inner, part, way, o, [a, c, d], [(u0, w0), (u1, w1), (u0, w1)]) }
+        }
+    }
+    for end in 0..2u64 {
+        let i = if end == 0 { 0 } else { s.nu - 1 }
+        let o = if end == 0 { add(s.mid[0], s.mid[nw], -1.0) } else { add(s.mid[i * nw], s.mid[(i - 1) * nw], -1.0) }
+        let r = base + i * ring
+        let u: f64 = if end == 0 { 0.0 } else { 1.0 }
+        for j in 0..(nw - 1) {
+            let (w0, w1) = (j.to_f64() / l, (j + 1).to_f64() / l)
+            let (a, b, c, d) = (r + j, r + j + 1, r + 2 * nw - j - 1, r + 2 * nw - j)
+            tri(mut m, outer, part, way, o, [a, b, c], [(u, w0), (u, w1), (u, w1)])
+            tri(mut m, outer, part, way, o, [a, c, d], [(u, w0), (u, w1), (u, w0)])
+        }
+        tri(mut m, outer, part, way, o, [r + nw - 1, r + nw, r + nw + 1], [(u, 1.0), (u, 1.0 + e), (u, 1.0)])
+        tri(mut m, outer, part, way, o, [r + 2 * nw, r + 2 * nw + 1, r], [(u, 0.0), (u, -e), (u, 0.0)])
+    }
+}
+
+priv fn single(mut m: Mesh, s: Sheet, n: [P3], t: Tile, part: u8, way: f64) {
+    let base = m.p.len()
+    // the band closes on itself: its last column is its first
+    let own = if t.kind == 0 { (s.nu - 1) * s.nw } else { s.nu * s.nw }
+    for i in 0..own { m.p.push(s.mid[i]) }
+    for i in 0..(s.nu - 1) {
+        for j in 0..(s.nw - 1) {
+            let (a, b) = (i * s.nw + j, (i + 1) * s.nw + j)
+            let o = add(n[a], n[b + 1], 1.0)
+            let (u0, u1, w0, w1) = (frac(i, s.nu), frac(i + 1, s.nu), frac(j, s.nw), frac(j + 1, s.nw))
+            tri(mut m, t, part, way, o, [base + a, base + b % own, base + (b + 1) % own], [(u0, w0), (u1, w0), (u1, w1)])
+            tri(mut m, t, part, way, o, [base + a, base + (b + 1) % own, base + a + 1], [(u0, w0), (u1, w1), (u0, w1)])
+        }
+    }
+}
+
+priv fn tile(kind: u64, x0: f64, y0: f64, x1: f64, y1: f64, s: Sheet) -> Tile {
+    Tile { kind, x0, y0, x1, y1, nu: s.nu, nw: s.nw, at: s.mid.clone() }
+}
+
+// ---------------------------------------------------------------- the pieces
+
+/// how far down the band's top edge is drawn in towards the knot
+priv fn dip(x: f64, y: f64) -> f64 { if y > 0.0 { 0.90 * (1.0 - st(1.0, 8.2, x.abs())) } else { 0.0 } }
+
+/// round her waist, top edge to bottom edge; both edges turned in
+priv fn band(d: [P3], arm: [f64]) -> (Sheet, f64) {
+    let n: u64 = 181
+    let hs: u64 = 9
+    let (lo, hi) = (99.0f64, -99.0f64)
+    for i in 0..d.len() { if arm[i] < 0.1 && (d[i].z - 108.6).abs() < 1.0 { lo = smaller(lo, d[i].y); hi = larger(hi, d[i].y) } }
+    let yc = (lo + hi) * 0.5
+    let r: Vec<f64> = Vec.filled(hs * n, 0.0)
+    for i in 0..d.len() {
+        if arm[i] >= 0.1 || d[i].z < ZB - 1.0 || d[i].z > ZT + 1.0 { continue }
+        let a = d[i].x.atan2(d[i].y - yc)
+        let q = (d[i].x * d[i].x + (d[i].y - yc) * (d[i].y - yc)).sqrt()
+        for h in 0..hs {
+            if (d[i].z - (ZB + (ZT - ZB) * frac(h, hs))).abs() > 0.45 { continue }
+            let c = ((a + PI) / (2.0 * PI) * 180.0).round_ties_even().to_i64()
+            for k in (c - 2)..(c + 3) {
+                let g = h * n + ((k + 360) % 180).to_u64()
+                if q > r[g] { r[g] = q }
+            }
+        }
+    }
+    for h in 0..hs {
+        let c: Vec<f64> = []
+        for k in 0..180i64 {
+            let (sum, tot) = (0.0f64, 0.0f64)
+            for e in (-9i64)..10 { let v = r[h * n + ((k + e + 180) % 180).to_u64()]; if v > 0.0 { let g = hump(e.to_f64(), 4.0); sum += v * g; tot += g } }
+            c.push(if tot > 0.0 { sum / tot } else { 0.0 })
+        }
+        for k in 0..180u64 { r[h * n + k] = larger(c[k], r[h * n + k] - 0.05) }
+        r[h * n + 180] = r[h * n]
+    }
+    let rows: u64 = 21
+    let mid: Vec<P3> = []
+    for i in 0..rows {
+        // the first and last three rows are the turned edges
+        let t = fitcli.clamp_f64((i.to_f64() - 3.0) / (rows - 7).to_f64(), 0.0, 1.0)
+        let turn = if i < 3 { (3 - i).to_f64() / 3.0 } else if i + 4 > rows { (i + 4 - rows).to_f64() / 3.0 } else { 0.0 }
+        for k in 0..n {
+            let a = -PI + 2.0 * PI * frac(k, n)
+            let most = 0.0
+            for h in 0..hs { most = larger(most, r[h * n + k]) }
+            let at = (1.0 - t) * (hs - 1).to_f64()
+            let h0 = smaller(at.floor(), (hs - 2).to_f64()).to_u64()
+            let own = r[h0 * n + k] + (r[(h0 + 1) * n + k] - r[h0 * n + k]) * (at - h0.to_f64())
+            let fold = 0.0
+            for (c, sl, ph, am) in [(0.22f64, 0.16f64, 0.4f64, 0.10f64), (0.48, -0.20, 2.1, 0.12), (0.74, 0.14, 4.0, 0.10)] {
+                fold += am * hump(t - c - sl * (a + ph).sin(), 0.085) * (0.6 + 0.4 * (2.0 * a + ph).cos())
+            }
+            let q = 0.45 * own + 0.55 * most + 0.20 + 0.10 * (1.0 - std.f64.pow((2.0 * t - 1.0).abs(), 4.0)) + fold
+            q = q - 0.50 * (1.0 - (1.0 - turn * turn).sqrt()) - 0.18 * turn
+            let (x, y) = (q * a.sin(), q * a.cos())
+            let top = ZT - dip(x, y)
+            let z = top + (ZB - top) * t + (if t < 0.5 { 0.13 } else { -0.13 }) * (turn * PI * 0.5).sin()
+            mid.push(p3(x, yc + y, z))
+        }
+    }
+    (Sheet { nu: n, nw: rows, mid: turned(mid, rows, n) }, yc)
+}
+
+/// rows and columns exchanged
+priv fn turned(v: [P3], rows: u64, n: u64) -> Vec<P3> {
+    let out: Vec<P3> = Vec.with_capacity(v.len())
+    for k in 0..n { for i in 0..rows { out.push(v[i * n + k]) } }
+    out
+}
+
+/// from over its top, down the front, to under it; u runs round, w across
+priv fn knot(s: Map) -> Sheet {
+    let (nu, nw): (u64, u64) = (41, 33)
+    let zc = 113.5 - LIFT
+    let y0 = high(s, 0.0, zc) - 0.05
+    let mid: Vec<P3> = []
+    let hz: [f64; 5] = [111.6, 112.6, 113.6, 114.6, 115.4]
+    let left: [f64; 5] = [-1.20, -1.30, -1.45, -1.80, -2.05]
+    let right: [f64; 5] = [1.35, 1.55, 1.75, 2.05, 2.15]
+    for i in 0..nu {
+        let b = PI * frac(i, nu)
+        let cz = if b.cos() >= 0.0 { std.f64.pow(b.cos(), 0.72) } else { -std.f64.pow(-b.cos(), 0.72) }
+        let cy = std.f64.pow(larger(b.sin(), 0.0), 0.72)
+        for j in 0..nw {
+            let a = (PI * (frac(j, nw) - 0.5)).sin()
+            let rho = std.f64.pow(larger(1.0 - std.f64.pow(a.abs(), 6.0), 0.0), 0.36)
+            let q = 1.55 * a + 0.22 * (3.1 * a + 0.8).sin() + 0.38 * (b * 0.9).cos() + 0.10
+            rho *= 1.0 + 0.075 * (2.0 * PI * q).cos() * cy
+            let z = zc + 1.92 * cz * rho
+            let zp = z + LIFT
+            let (l, r) = (curve(hz, left, zp), curve(hz, right, zp))
+            mid.push(p3((l + r) * 0.5 + (r - l) * 0.5 * a, y0 + 1.62 * cy * rho, z))
+        }
+    }
+    Sheet { nu, nw, mid }
+}
+
+/// how far the two faces of a loop stand apart from its upper edge, where they meet, to its open lower one
+priv fn over_top(w: f64) -> f64 {
+    let q = 1.0 - smaller(w / 0.50, 1.0)
+    (1.0 - q * q).sqrt() * (1.0 - 0.22 * st(0.6, 1.0, w))
+}
+
+/// out along the front, round the fold, back behind; w from its upper to its lower edge
+priv fn bow_loop(sg: f64, s: Map) -> Sheet {
+    let (nu, nw): (u64, u64) = (73, 25)
+    let k: [f64; 6] = [0.0, 0.25, 0.5, 0.75, 0.93, 1.0]
+    let right = sg > 0.0
+    let tx: [f64; 6] = if right { [0.9, 3.2, 5.7, 8.0, 9.55, 9.95] } else { [0.9, 3.1, 5.6, 7.9, 9.35, 9.75] }
+    let tz: [f64; 6] = if right { [114.7, 114.72, 113.8, 112.45, 111.45, 110.8] } else { [114.7, 114.68, 113.75, 112.45, 111.6, 111.05] }
+    let fx: [f64; 6] = if right { [0.9, 2.9, 4.2, 5.55, 6.75, 7.15] } else { [0.9, 2.8, 4.1, 5.35, 6.55, 6.95] }
+    let fz: [f64; 6] = [113.75, 112.2, 110.3, 108.2, 106.6, 106.15]
+    let bx: [f64; 6] = if right { [0.9, 2.9, 4.3, 5.25, 6.1, 7.05] } else { [0.9, 2.8, 4.2, 5.1, 5.9, 6.85] }
+    let bz: [f64; 6] = [113.75, 112.2, 110.1, 107.7, 106.1, 106.0]
+    let mid: Vec<P3> = []
+    for i in 0..nu {
+        let t = 2.0 * frac(i, nu) - 1.0
+        let a = 1.0 - t.abs()
+        let u = 1.0 - (1.0 - a) * (1.0 - a)
+        let front = t <= 0.0
+        let (ax, az) = (curve(k, tx, u), curve(k, tz, u) - LIFT)
+        let (cx, cz) = if front { (curve(k, fx, u), curve(k, fz, u) - LIFT) } else { (curve(k, bx, u), curve(k, bz, u) - LIFT) }
+        let open = (0.26 + 1.95 * st(0.0, 0.70, u)) * larger(1.0 - std.f64.pow(u, 3.6), 0.0).sqrt()
+        for j in 0..nw {
+            let w = frac(j, nw)
+            let (x, z) = (ax + (cx - ax) * w, az + (cz - az) * w)
+            let root = high(s, 0.0, 108.2) + 0.62
+            let far = 11.9 + 2.1 * w
+            let y = root + (far - root) * std.f64.pow(u, 1.7) + (0.35 + 0.55 * w) * (PI * u).sin()
+            let fade = st(0.0, 0.10, u) * (1.0 - u)
+            let ply = 0.40 * fade * (2.0 * PI * (2.6 * w + 0.12)).cos() * (0.5 + 0.5 * st(0.0, 0.25, w))
+            y += (if front { 1.0 } else { -1.0 }) * larger(open * over_top(w), 0.085) + (if front { ply } else { ply * 0.4 })
+            let least = high(s, sg * x, z) + 0.60
+            mid.push(p3(sg * x, soft(y, least, 0.12), z))
+        }
+    }
+    Sheet { nu, nw, mid }
+}
+
+/// from under the knot down the skirt; w from its inner to its outer edge
+priv fn tail(sg: f64, s: Map, bare: Map) -> Sheet {
+    let (nu, nw): (u64, u64) = (61, 25)
+    let right = sg > 0.0
+    let iz: [f64; 9] = [88.3, 90.0, 94.0, 98.0, 101.0, 104.5, 107.0, 109.5, 113.4]
+    let ix: [f64; 9] = if right { [3.25, 3.0, 2.6, 2.1, 1.65, 1.25, 1.10, 1.17, 0.9] } else { [2.88, 2.65, 2.15, 1.65, 1.25, 0.90, 0.75, 0.78, 0.7] }
+    let oz: [f64; 9] = [91.5, 93.0, 96.5, 100.0, 102.5, 105.5, 107.5, 110.4, 113.4]
+    let ox: [f64; 9] = if right { [9.10, 8.85, 8.30, 7.60, 6.95, 6.00, 5.45, 4.15, 2.0] } else { [9.15, 8.70, 7.95, 7.20, 6.60, 5.75, 5.25, 4.15, 1.9] }
+    let mid: Vec<P3> = []
+    for i in 0..nu {
+        let t = frac(i, nu)
+        let (za, zb) = (113.4 + (88.3 - 113.4) * t, 113.4 + (91.5 - 113.4) * t)
+        let (xa, xb) = (curve(iz, ix, za), curve(oz, ox, zb))
+        for j in 0..nw {
+            let w = frac(j, nw)
+            let (x, z) = (sg * (xa + (xb - xa) * w), za + (zb - za) * w - LIFT)
+            let ply = 0.10 * (1.0 - st(0.05, 0.5, t)) * (1.0 + (2.0 * PI * (2.2 * w + 0.35)).cos())
+            let fold = 0.17 * hump(w - 0.42 - 0.10 * t, 0.10) * st(0.1, 0.4, t)
+            let y = soft(high(s, x, z) + 0.16, high(bare, x, z) + 0.22, 0.05)
+            mid.push(p3(x, y + THICK * 0.5 + ply + fold, z))
+        }
+    }
+    Sheet { nu, nw, mid }
+}
+
+// ---------------------------------------------------------------- texture
+
+struct Yarn { n: u64, a: Vec<f64>, b: Vec<f64> }
+
+priv fn wrap_blur(v: [f64], n: u64, sigma: f64) -> Vec<f64> {
+    let cur: Vec<f64> = Vec.with_capacity(v.len())
+    for i in 0..v.len() { cur.push(v[i]) }
+    let r = (sigma * 3.0).ceil().to_i64()
+    for axis in 0..3u64 {
+        let step: u64 = if axis == 0 { 1 } else if axis == 1 { n } else { n * n }
+        let out: Vec<f64> = Vec.with_capacity(v.len())
+        for i in 0..cur.len() {
+            let c = (i / step) % n
+            let base = i - c * step
+            let sum = 0.0
+            for e in (-r)..(r + 1) {
+                let q = (c.to_i64() + e + 4 * n.to_i64()) % n.to_i64()
+                sum += cur[base + q.to_u64() * step] * (-0.5 * (e.to_f64() / sigma) * (e.to_f64() / sigma)).exp()
+            }
+            out.push(sum)
+        }
+        cur = out
+    }
+    let sq = 0.0
+    for i in 0..cur.len() { sq += cur[i] * cur[i] }
+    let k = 1.0 / (sq / cur.len().to_f64()).sqrt()
+    for i in 0..cur.len() { cur[i] *= k }
+    cur
+}
+
+/// yarn in space, as on the dress, so that no seam or stretched part of the layout shows in it
+priv fn yarn() -> Yarn {
+    let n: u64 = 80
+    let state: u64 = 88172645463325252
+    let v: Vec<f64> = Vec.with_capacity(n * n * n)
+    for _ in 0..(n * n * n) {
+        let sum = 0.0
+        for _ in 0..4u64 {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            sum += (state >> 12).to_f64() / 4503599627370496.0 - 0.5
+        }
+        v.push(sum)
+    }
+    Yarn { n, a: wrap_blur(v, n, 0.8), b: wrap_blur(v, n, 1.8) }
+}
+
+priv fn thread(y: Yarn, p: P3) -> f64 {
+    let c = [(p.x + 40.0) / 0.085, (p.y + 40.0) / 0.085, p.z / 0.085]
+    let (ix, iy, iz) = (c[0].floor(), c[1].floor(), c[2].floor())
+    let (fx, fy, fz) = (c[0] - ix, c[1] - iy, c[2] - iz)
+    let sum = 0.0
+    for k in 0..8u64 {
+        let (dx, dy, dz) = (k & 1, (k >> 1) & 1, k >> 2)
+        let w = (if dx == 1 { fx } else { 1.0 - fx }) * (if dy == 1 { fy } else { 1.0 - fy }) * (if dz == 1 { fz } else { 1.0 - fz })
+        let at = (((iz.to_u64() + dz) % y.n) * y.n + (iy.to_u64() + dy) % y.n) * y.n + (ix.to_u64() + dx) % y.n
+        sum += w * (0.034 * y.a[at] + 0.026 * y.b[at])
+    }
+    sum
+}
+
+/// how dark the cloth is drawn: its log, at u along and w across a piece `wide` cm wide and `long` cm long here
+priv fn ink(kind: u64, u: f64, w: f64, wide: f64, long: f64) -> f64 {
+    let e = smaller(w, 1.0 - w) * wide
+    let line = -0.70 * hump(e, 0.09) - 0.16 * hump(e - 0.30, 0.045)
+    if kind == 0 {
+        // band: u round her, w down
+        let a = -PI + 2.0 * PI * u
+        let l = -0.55 * hump(w - 0.10, 0.030) - 0.55 * hump(w - 0.90, 0.030)
+        for (c, sl, ph, am) in [(0.34f64, 0.16f64, 0.4f64, 0.26f64), (0.58, -0.20, 2.1, 0.30), (0.80, 0.14, 4.0, 0.22)] {
+            let d = (w - 0.12) / 0.76 - c - sl * (a + ph).sin()
+            l += -am * hump(d, 0.035) * (0.45 + 0.55 * (a + ph * 1.7).cos().abs()) + 0.05 * hump(d + 0.10, 0.05)
+        }
+        // under the knot's sides, where the cloth is drawn together
+        let c = a.abs()
+        for q in [0.32f64, 0.52, 0.72] { l -= 0.30 * hump(w - q - (0.5 - q) * -0.3 * c, 0.03) * (1.0 - st(0.12, 0.62, c)) }
+        l - 0.35 * (1.0 - st(0.08, 0.26, c))
+    } else if kind == 1 {
+        let b = PI * u
+        let a = (PI * (w - 0.5)).sin()
+        let q = 1.55 * a + 0.22 * (3.1 * a + 0.8).sin() + 0.38 * (b * 0.9).cos() + 0.10
+        let c = 0.5 - 0.5 * (2.0 * PI * q).cos()
+        -0.42 * c * c * c - 0.5 * st(0.80, 1.0, a.abs()) - 0.45 * (1.0 - st(0.0, 0.16, u)) - 0.55 * st(0.70, 0.95, u)
+    } else if kind == 2 || kind == 3 {
+        // a loop; its fold lies in the middle of the strip
+        let t = 1.0 - (2.0 * u - 1.0).abs()
+        let r = 1.0 - (1.0 - t) * (1.0 - t)
+        let c = 0.5 - 0.5 * (2.0 * PI * (2.6 * w + 0.12)).cos()
+        let l = line - 0.40 * c * c * c * (1.0 - st(0.12, 0.72, r)) - 0.42 * (1.0 - st(0.10, 0.34, r))
+        l -= 0.42 * hump(w - 0.66 + 0.05 * r, 0.05 + 0.07 * r) * (1.0 - st(0.15, 0.58, r))
+        l += 0.07 * hump(w - 0.16, 0.14) - 0.50 * hump((t - 1.0) * long * 0.5, 0.07)
+        if kind == 3 { l = l * 0.5 - 1.0 + 0.32 * r } else if u > 0.5 { l -= 0.12 }
+        l
+    } else {
+        let c = 0.5 - 0.5 * (2.0 * PI * (2.2 * w + 0.35)).cos()
+        let l = line - 0.45 * c * c * (1.0 - st(0.12, 0.52, u)) - 0.60 * (1.0 - st(0.05, 0.17, u))
+        l -= 0.13 * hump(w - 0.56 - 0.10 * u, 0.045) * st(0.15, 0.4, u) - 0.06 * hump(w - 0.42 - 0.10 * u, 0.07) * st(0.15, 0.4, u)
+        l -= 0.62 * hump((1.0 - u) * long, 0.07) + 0.16 * hump((1.0 - u) * long - 0.30, 0.045)
+        if kind == 5 { l - 0.45 } else { l }
+    }
+}
+
+priv fn paint(tiles: [Tile], base: [f64; 3]) -> (fitcli.Image, fitcli.Image) {
+    let y = yarn()
+    let n = TEX * TEX
+    let l: Vec<f64> = Vec.filled(n, 0.0)
+    let h: Vec<f64> = Vec.filled(n, 1.0)
+    for q in 0..tiles.len() {
+        let t = tiles[q]
+        // length and width in cm, row by row
+        let wide: Vec<f64> = []
+        for i in 0..t.nu {
+            let sum = 0.0
+            for j in 1..t.nw { let d = add(t.at[i * t.nw + j], t.at[i * t.nw + j - 1], -1.0); sum += dot(d, d).sqrt() }
+            wide.push(sum)
+        }
+        let long = 0.0
+        for i in 1..t.nu { let d = add(t.at[i * t.nw + t.nw / 2], t.at[(i - 1) * t.nw + t.nw / 2], -1.0); long += dot(d, d).sqrt() }
+        let pad = 5.0
+        let (r0, r1) = (larger(t.y0 - pad, 0.0).to_u64(), smaller(t.y1 + pad, TEX.to_f64()).to_u64())
+        let (c0, c1) = (larger(t.x0 - pad, 0.0).to_u64(), smaller(t.x1 + pad, TEX.to_f64()).to_u64())
+        for r in r0..r1 {
+            let w = fitcli.clamp_f64((r.to_f64() + 0.5 - t.y0) / (t.y1 - t.y0), 0.0, 1.0)
+            for c in c0..c1 {
+                let u = fitcli.clamp_f64((c.to_f64() + 0.5 - t.x0) / (t.x1 - t.x0), 0.0, 1.0)
+                let (gu, gw) = (u * (t.nu - 1).to_f64(), w * (t.nw - 1).to_f64())
+                let (i, j) = (smaller(gu, (t.nu - 2).to_f64()).floor().to_u64(), smaller(gw, (t.nw - 2).to_f64()).floor().to_u64())
+                let (a, b) = (gu - i.to_f64(), gw - j.to_f64())
+                let k = i * t.nw + j
+                let p = mix(mix(t.at[k], t.at[k + t.nw], a), mix(t.at[k + 1], t.at[k + t.nw + 1], a), b)
+                let f = thread(y, p)
+                let v = ink(t.kind, u, w, wide[i] + (wide[i + 1] - wide[i]) * a, long)
+                let at = r * TEX + c
+                l[at] = fitcli.clamp_f64(v, -1.5, 0.12).exp() * (1.0 + f)
+                h[at] = fitcli.clamp_f64(v, -0.8, 0.12) * 0.8 + f * 0.6
+            }
+        }
+    }
+    let col: Vec<u8> = Vec.with_capacity(n * 3)
+    for i in 0..n {
+        let v = if l[i] == 0.0 { 1.0 } else { l[i] }
+        for c in 0..3u64 { col.push(fitcli.clamp_f64(v * base[c] * 0.97, 0.0, 255.0).to_u8()) }
+    }
+    for i in 0..n { h[i] = if l[i] == 0.0 { 0.0 } else { h[i] * 110.0 } }
+    let g = fitcli.gauss_blur(h, TEX, TEX, 1, 1.5)
+    let nm: Vec<u8> = Vec.with_capacity(n * 3)
+    for r in 0..TEX {
+        for c in 0..TEX {
+            let (x0, x1) = (if c > 0 { c - 1 } else { c }, if c + 1 < TEX { c + 1 } else { c })
+            let (y0, y1) = (if r > 0 { r - 1 } else { r }, if r + 1 < TEX { r + 1 } else { r })
+            let gx = (g[r * TEX + x1] - g[r * TEX + x0]) * 0.5
+            let gy = (g[y1 * TEX + c] - g[y0 * TEX + c]) * 0.5
+            let v = unit(p3(-gx * 0.045, gy * 0.045, 1.0))
+            nm.push(((v.x * 0.5 + 0.5) * 255.0).to_u8())
+            nm.push(((v.y * 0.5 + 0.5) * 255.0).to_u8())
+            nm.push(((v.z * 0.5 + 0.5) * 255.0).to_u8())
+        }
+    }
+    (fitcli.Image { w: TEX, h: TEX, ch: 3, data: move col }, fitcli.Image { w: TEX, h: TEX, ch: 3, data: move nm })
+}
+
+// ---------------------------------------------------------------- rest pose
+
+/// Where the points must stand at rest for the bones to bring them to p. The bones' moves are read off the dress, which has both.
+priv fn unpose(dp: [P3], dv: [P3], wi: [u64], ww: [f64], pick: [bool], bones: u64, p: [P3], swi: [u64], sww: [f64]) -> (Vec<P3>, f64) {
+    let slot: Vec<i64> = Vec.filled(bones, -1)
+    let nb: u64 = 0
+    for i in 0..sww.len() { if sww[i] > 0.0 && slot[swi[i]] < 0 { slot[swi[i]] = nb.to_i64(); nb += 1 } }
+    let n = nb * 4
+    let m: Vec<f64> = Vec.filled(n * (n + 3), 0.0)
+    let w8 = n + 3
+    let idx: Vec<u64> = []
+    let val: Vec<f64> = []
+    let res = 0.0
+    for pass in 0..2u64 {
+        for i in 0..dp.len() {
+            if !pick[i] { continue }
+            let tot = 0.0
+            let known = true
+            for k in 0..8u64 { let w = ww[i * 8 + k]; if w > 0.004 { tot += w; if slot[wi[i * 8 + k]] < 0 { known = false } } }
+            if !known { continue }
+            idx.clear()
+            val.clear()
+            let x = [dv[i].x / 10.0, dv[i].y / 10.0, (dv[i].z - 100.0) / 10.0, 1.0]
+            for k in 0..8u64 {
+                let w = ww[i * 8 + k]
+                if w <= 0.004 { continue }
+                for c in 0..4u64 { idx.push(slot[wi[i * 8 + k]].to_u64() * 4 + c); val.push(w / tot * x[c]) }
+            }
+            let d = [dp[i].x - dv[i].x, dp[i].y - dv[i].y, dp[i].z - dv[i].z]
+            if pass == 0 {
+                for a in 0..idx.len() {
+                    for b in 0..idx.len() { m[idx[a] * w8 + idx[b]] += val[a] * val[b] }
+                    for c in 0..3u64 { m[idx[a] * w8 + n + c] += val[a] * d[c] }
+                }
+            } else {
+                for c in 0..3u64 {
+                    let q = 0.0
+                    for a in 0..idx.len() { q += val[a] * m[idx[a] * w8 + n + c] }
+                    res = larger(res, (q - d[c]).abs())
+                }
+            }
+        }
+        if pass == 0 {
+            for a in 0..n { m[a * w8 + a] += 1e-3 }
+            for a in 0..n {
+                let k = 1.0 / m[a * w8 + a]
+                for c in a..w8 { m[a * w8 + c] *= k }
+                for r in 0..n {
+                    if r == a { continue }
+                    let f = m[r * w8 + a]
+                    if f == 0.0 { continue }
+                    for c in a..w8 { m[r * w8 + c] -= f * m[a * w8 + c] }
+                }
+            }
+        }
+    }
+    let out: Vec<P3> = Vec.with_capacity(p.len())
+    for i in 0..p.len() {
+        let v = p[i]
+        let tot = 0.0
+        for k in 0..8u64 { if sww[i * 8 + k] > 0.004 { tot += sww[i * 8 + k] } }
+        for _ in 0..12u64 {
+            let x = [v.x / 10.0, v.y / 10.0, (v.z - 100.0) / 10.0, 1.0]
+            let d: [f64; 3] = [0.0, 0.0, 0.0]
+            for k in 0..8u64 {
+                let w = sww[i * 8 + k]
+                if w <= 0.004 { continue }
+                let s = slot[swi[i * 8 + k]].to_u64() * 4
+                for c in 0..3u64 { for a in 0..4u64 { d[c] += w / tot * x[a] * m[(s + a) * w8 + n + c] } }
+            }
+            v = p3(p[i].x - d[0], p[i].y - d[1], p[i].z - d[2])
+        }
+        out.push(v)
+    }
+    (out, res)
+}
+
+// ---------------------------------------------------------------- looking at it
+
+struct View { w: u64, h: u64, z: Vec<f64>, id: Vec<u8>, rgb: Vec<f64> }
+
+const PIC: f64 = 7.613636363636363      // picture pixels to the cm
+const LOW: f64 = 78.0
+const HIGH: f64 = 118.0
+
+/// sideways place in the picture (cm from its middle) and nearness to the eye
+priv fn seen_at(v: u64, p: P3) -> (f64, f64) {
+    if v == 0 { (p.x, p.y) }
+    else if v == 1 { (p.x * 0.788011 + p.y * 0.615661 - 1.0, p.y * 0.788011 - p.x * 0.615661) }
+    else if v == 2 { (p.y - 1.6, -p.x) }
+    else { (-p.x, -p.y) }
+}
+
+priv fn draw(mut f: View, which: u64, k: f64, p: [P3], n: [P3], t: [u64], uv: [f64], part: [u8], tex: fitcli.Image) {
+    for q in 0..(t.len() / 3) {
+        let sx: [f64; 3] = [0.0, 0.0, 0.0]
+        let sy: [f64; 3] = [0.0, 0.0, 0.0]
+        let sd: [f64; 3] = [0.0, 0.0, 0.0]
+        let li: [f64; 3] = [0.0, 0.0, 0.0]
+        for c in 0..3u64 {
+            let a = p[t[q * 3 + c]]
+            let (x, d) = seen_at(which, a)
+            sx[c] = f.w.to_f64() * 0.5 + x * k
+            sy[c] = (HIGH - a.z - LIFT) * k
+            sd[c] = d
+            let (nx, nd) = seen_at(which, n[t[q * 3 + c]])
+            let zero = seen_at(which, p3(0.0, 0.0, 0.0))
+            let g = unit(p3(nx - zero.0, nd - zero.1, n[t[q * 3 + c]].z))
+            li[c] = 1.24 + 0.80 * larger(g.x * -0.30 + g.y * 0.72 + g.z * 0.62, -0.3)
+        }
+        let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0])
+        if area.abs() < 1e-9 { continue }
+        let x0 = larger(smaller(sx[0], smaller(sx[1], sx[2])).ceil(), 0.0)
+        let x1 = smaller(larger(sx[0], larger(sx[1], sx[2])).floor(), (f.w - 1).to_f64())
+        let y0 = larger(smaller(sy[0], smaller(sy[1], sy[2])).ceil(), 0.0)
+        let y1 = smaller(larger(sy[0], larger(sy[1], sy[2])).floor(), (f.h - 1).to_f64())
+        if x1 < x0 || y1 < y0 { continue }
+        for j in y0.to_u64()..(y1.to_u64() + 1) {
+            for i in x0.to_u64()..(x1.to_u64() + 1) {
+                let (px, py) = (i.to_f64(), j.to_f64())
+                let b = ((px - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (py - sy[0])) / area
+                let c = ((sx[1] - sx[0]) * (py - sy[0]) - (px - sx[0]) * (sy[1] - sy[0])) / area
+                if b < -1e-9 || c < -1e-9 || b + c > 1.0 + 1e-9 { continue }
+                let a = 1.0 - b - c
+                let d = a * sd[0] + b * sd[1] + c * sd[2]
+                let at = j * f.w + i
+                if d <= f.z[at] { continue }
+                f.z[at] = d
+                f.id[at] = part[q]
+                let u = a * uv[q * 6] + b * uv[q * 6 + 2] + c * uv[q * 6 + 4]
+                let v = 1.0 - (a * uv[q * 6 + 1] + b * uv[q * 6 + 3] + c * uv[q * 6 + 5])
+                let tx = fitcli.clamp_f64(u * tex.w.to_f64(), 0.0, (tex.w - 1).to_f64()).to_u64()
+                let ty = fitcli.clamp_f64(v * tex.h.to_f64(), 0.0, (tex.h - 1).to_f64()).to_u64()
+                let l = a * li[0] + b * li[1] + c * li[2]
+                for h in 0..3u64 { f.rgb[at * 3 + h] = tex.data[(ty * tex.w + tx) * tex.ch + h].to_f64() * l }
+            }
+        }
+    }
+}
+
+priv fn vertex_normals(p: [P3], t: [u64], way: f64) -> Vec<P3> {
+    let n: Vec<P3> = Vec.filled(p.len(), p3(0.0, 0.0, 0.0))
+    for q in 0..(t.len() / 3) {
+        let (a, b, c) = (t[q * 3], t[q * 3 + 1], t[q * 3 + 2])
+        let g = cross(add(p[b], p[a], -1.0), add(p[c], p[a], -1.0))
+        n[a] = add(n[a], g, way)
+        n[b] = add(n[b], g, way)
+        n[c] = add(n[c], g, way)
+    }
+    for i in 0..n.len() { n[i] = unit(n[i]) }
+    n
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+priv fn cm(v: f64) -> str { "${fitcli.round_dec(v, 2.0)}" }
+
+/// how far the drawn dark line lies from the edge of the parts from..=to in the front view; + is outside it
+priv fn against(f: View, k: f64, dark: [f64], from: u8, to: u8) -> Vec<f64> {
+    let m: Vec<f64> = Vec.with_capacity(f.id.len())
+    for i in 0..f.id.len() { m.push(if f.id[i] >= from && f.id[i] <= to { 1.0 } else { 0.0 }) }
+    let g = fitcli.gauss_blur(m, f.w, f.h, 1, k * 0.12)
+    let out: Vec<f64> = []
+    for y in 20..(f.h - 20) {
+        if y % 4 != 0 { continue }
+        for x in 20..(f.w - 20) {
+            let at = y * f.w + x
+            let edge = m[at] > 0.5 && (m[at - 1] < 0.5 || m[at + 1] < 0.5 || m[at - f.w] < 0.5 || m[at + f.w] < 0.5)
+            if !edge { continue }
+            let d = unit(p3(g[at - 1] - g[at + 1], 0.0, g[at - f.w] - g[at + f.w]))
+            let best = 1e9
+            let off = 0.0
+            for s in (-24i64)..25 {
+                let c = s.to_f64() * 0.05
+                let (a, b) = (x.to_f64() + d.x * c * k, y.to_f64() + d.z * c * k)
+                if a < 0.0 || b < 0.0 || a >= f.w.to_f64() || b >= f.h.to_f64() { continue }
+                // of two lines equally dark the nearer one is meant
+                let v = dark[b.to_u64() * f.w + a.to_u64()] + 5.0 * c.abs()
+                if v < best { best = v; off = c }
+            }
+            out.push(off)
+        }
+    }
+    out
+}
+
+/// sash <work> <who_nn>: the sash with its tied bow, laid on the dress in ward/<who_nn>_top.npz.
+/// Writes ward/<who_nn>_sash.npz, its _c, _pure and _n textures, and tmp/sash_look.png beside the drawing.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 || !fitcli.valid_outfit(args[1]) {
+                std.sys.Stdio.eprintln("usage: sash <work> <who_nn>")
+                return 2
+            }
+            let tag = args[1].clone()
+            let subject = tag[0..(tag.len() - 3)]
+            let review = std.sys.Env.var("FIT_REVIEW") ?? "review/r5"
+            let work = args[0]
+            let z = read_npz(std.path.join(work, "ward/${tag}_top.npz"))?
+            let flat = f64s(z[find(z, "p.npy")?].data)
+            let flatv = f64s(z[find(z, "v.npy")?].data)
+            let dt = i64s(z[find(z, "t.npy")?].data)
+            let duv = f64s(z[find(z, "uv.npy")?].data)
+            let wi = i64s(z[find(z, "wi.npy")?].data)
+            let ww = f64s(z[find(z, "ww.npy")?].data)
+            let bm = find(z, "bones.npy")?
+            let bones = names(z[bm].data, 341)?
+            let nd = flat.len() / 3
+            let dp: Vec<P3> = Vec.with_capacity(nd)
+            let dv: Vec<P3> = Vec.with_capacity(nd)
+            let arm: Vec<f64> = Vec.with_capacity(nd)
+            for i in 0..nd {
+                dp.push(p3(flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2]))
+                dv.push(p3(flatv[i * 3], flatv[i * 3 + 1], flatv[i * 3 + 2]))
+                let a = 0.0
+                for k in 0..8u64 { let b = bones[wi[i * 8 + k]]; if b.starts_with("upperarm") || b.starts_with("lowerarm") || b.starts_with("hand") { a += ww[i * 8 + k] } }
+                arm.push(a)
+            }
+            // which way round the dress has its triangles
+            let sense = 0.0
+            for q in 0..(dt.len() / 3) {
+                let (a, b, c) = (dp[dt[q * 3]], dp[dt[q * 3 + 1]], dp[dt[q * 3 + 2]])
+                if arm[dt[q * 3]] > 0.1 || a.z > 105.0 || a.z < 80.0 { continue }
+                sense += dot(cross(add(b, a, -1.0), add(c, a, -1.0)), p3(a.x, a.y - 3.0, 0.0))
+            }
+            let way = if sense > 0.0 { 1.0 } else { -1.0 }
+
+            let bare = Map { nx: 281, nz: 341, y: Vec.filled(281 * 341, -5.0) }
+            for q in 0..(dt.len() / 3) {
+                if arm[dt[q * 3]] > 0.1 || arm[dt[q * 3 + 1]] > 0.1 || arm[dt[q * 3 + 2]] > 0.1 { continue }
+                lay(mut bare, dp[dt[q * 3]], dp[dt[q * 3 + 1]], dp[dt[q * 3 + 2]])
+            }
+            let dress = Map { nx: 281, nz: 341, y: bare.y.clone() }
+            let m = Mesh { p: [], t: [], uv: [], part: [] }
+            let tiles: Vec<Tile> = []
+            let (ba, yc) = band(dp, arm)
+            let bn = sheet_normals(ba, p3(0.0, 1.0, 0.0), 90 * ba.nw + 10)
+            tiles.push(tile(0, 0.0, 6.0, 2048.0, 306.0, ba))
+            single(mut m, ba, bn, tiles[0], 1, way)
+            for q in 0..(m.t.len() / 3) { lay(mut bare, m.p[m.t[q * 3]], m.p[m.t[q * 3 + 1]], m.p[m.t[q * 3 + 2]]) }
+            let over = taut(bare, 2, 4.0)
+            let kn = knot(over)
+            let kk = sheet_normals(kn, p3(0.0, 1.0, 0.0), 20 * kn.nw + 16)
+            tiles.push(tile(1, 6.0, 1656.0, 406.0, 2036.0, kn))
+            single(mut m, kn, kk, tiles[1], 4, way)
+            for side in 0..2u64 {
+                let sg = if side == 0 { -1.0 } else { 1.0 }
+                let x0 = 6.0 + 1024.0 * side.to_f64()
+                let lp = bow_loop(sg, over)
+                let ln = sheet_normals(lp, p3(0.0, 1.0, 0.0), 14 * lp.nw + 12)
+                tiles.push(tile(2, x0, 318.0, x0 + 1010.0, 638.0, lp))
+                tiles.push(tile(3, x0, 652.0, x0 + 1010.0, 962.0, lp))
+                cloth(mut m, lp, ln, tiles[tiles.len() - 2], tiles[tiles.len() - 1], 3, way)
+                let tl = tail(sg, over, bare)
+                let tn = sheet_normals(tl, p3(0.0, 1.0, 0.0), 30 * tl.nw + 12)
+                tiles.push(tile(4, x0, 976.0, x0 + 1010.0, 1306.0, tl))
+                tiles.push(tile(5, x0, 1320.0, x0 + 1010.0, 1640.0, tl))
+                cloth(mut m, tl, tn, tiles[tiles.len() - 2], tiles[tiles.len() - 1], 2, way)
+                // the tail's under side against what it lies on
+                let gaps: Vec<f64> = []
+                for i in 0..tl.mid.len() { let q = add(tl.mid[i], tn[i], -THICK * 0.5); gaps.push(q.y - high(bare, q.x, q.z)) }
+                let g = gaps.clone()
+                say("tail $side: gap to the dress ${cm(fitcli.percentile_linear(mut gaps, 0.0))} least, ${cm(fitcli.percentile_linear(mut g, 0.5))} half, ${cm(fitcli.percentile_linear(mut g, 1.0))} most")?
+                let lg: Vec<f64> = []
+                for i in 0..lp.mid.len() { let q = add(lp.mid[i], ln[i], THICK * 0.5); lg.push(q.y - high(bare, q.x, q.z)) }
+                say("loop $side: back face to the dress ${cm(fitcli.percentile_linear(mut lg, 0.0))} least")?
+            }
+
+            // the dress's own colour below the sash
+            let top = fitcli.read_png(std.path.join(work, "ward/${tag}_top_c.png"))?
+            let ch: [Vec<f64>; 3] = [[], [], []]
+            for q in 0..(dt.len() / 3) {
+                let a = dp[dt[q * 3]]
+                if a.z < 85.0 || a.z > 98.0 || arm[dt[q * 3]] > 0.1 { continue }
+                let u = (duv[q * 6] + duv[q * 6 + 2] + duv[q * 6 + 4]) / 3.0
+                let v = 1.0 - (duv[q * 6 + 1] + duv[q * 6 + 3] + duv[q * 6 + 5]) / 3.0
+                let at = ((v * top.h.to_f64()).to_u64() * top.w + (u * top.w.to_f64()).to_u64()) * top.ch
+                for c in 0..3u64 { ch[c].push(top.data[at + c].to_f64()) }
+            }
+            let base: [f64; 3] = [0.0, 0.0, 0.0]
+            for c in 0..3u64 { base[c] = fitcli.percentile_linear(mut ch[c], 0.5) }
+            say("cloth colour ${cm(base[0])} ${cm(base[1])} ${cm(base[2])}")?
+            let (col, nm) = paint(tiles, base)
+            fitcli.write_png(std.path.join(work, "ward/${tag}_sash_c.png"), col)?
+            fitcli.write_png(std.path.join(work, "ward/${tag}_sash_pure.png"), col)?
+            fitcli.write_png(std.path.join(work, "ward/${tag}_sash_n.png"), nm)?
+
+            // skin weights: the waist's for band, knot and loops; the tails pass over to the skirt they lie on
+            let np = m.p.len()
+            let kind: Vec<u8> = Vec.filled(np, 0)
+            for q in 0..m.part.len() { for c in 0..3u64 { kind[m.t[q * 3 + c]] = m.part[q] } }
+            let ask: Vec<f64> = []
+            for i in 0..np { ask.push(fitcli.clamp_f64(m.p[i].x, -9.0, 9.0)); ask.push(m.p[i].y); ask.push(fitcli.clamp_f64(m.p[i].z, 107.0, 110.0)) }
+            for i in 0..np { ask.push(m.p[i].x); ask.push(m.p[i].y); ask.push(m.p[i].z) }
+            let cloud = flat.clone()
+            for i in 0..nd { if arm[i] > 0.1 { cloud[i * 3] = 1000.0 + cloud[i * 3] } }
+            let (_, near) = fitcli.nearest_points_3d(cloud, ask)
+            let swi: Vec<u64> = Vec.with_capacity(np * 8)
+            let sww: Vec<f64> = Vec.with_capacity(np * 8)
+            let pool: Vec<f64> = Vec.filled(341, 0.0)
+            for i in 0..np {
+                let low = if kind[i] == 2 { 1.0 - st(101.5, 106.5, m.p[i].z) } else { 0.0 }
+                for b in 0..341u64 { pool[b] = 0.0 }
+                let (a, b) = (near[i].to_u64(), near[np + i].to_u64())
+                for k in 0..8u64 {
+                    pool[wi[a * 8 + k]] += ww[a * 8 + k] * (1.0 - low)
+                    pool[wi[b * 8 + k]] += ww[b * 8 + k] * low
+                }
+                let start = sww.len()
+                let sum = 0.0
+                for _ in 0..8u64 {
+                    let best: u64 = 0
+                    for q in 0..341u64 { if pool[q] > pool[best] { best = q } }
+                    let v = if pool[best] > 0.004 { pool[best] } else { 0.0 }
+                    swi.push(if v > 0.0 { best } else { 0 })
+                    sww.push(v)
+                    sum += v
+                    pool[best] = 0.0
+                }
+                for k in start..sww.len() { sww[k] /= sum }
+            }
+            let pick: Vec<bool> = Vec.with_capacity(nd)
+            for i in 0..nd { pick.push(arm[i] < 0.02 && dp[i].z > 80.0 && dp[i].z < 114.0) }
+            let (v, left) = unpose(dp, dv, wi, ww, pick, 341, m.p, swi, sww)
+            let moved = 0.0
+            for i in 0..np { let d = add(v[i], m.p[i], -1.0); moved = larger(moved, dot(d, d).sqrt()) }
+            say("rest pose: bones read off the dress to ${fitcli.round_dec(left, 4.0)} cm, sash moved ${cm(moved)} at most")?
+
+            let fv: Vec<f64> = []
+            let fp: Vec<f64> = []
+            for i in 0..np { fv.push(v[i].x); fv.push(v[i].y); fv.push(v[i].z); fp.push(m.p[i].x); fp.push(m.p[i].y); fp.push(m.p[i].z) }
+            let nt = m.part.len()
+            let none: Vec<f64> = []
+            let out: Vec<Member> = []
+            out.push(Member { name: "v.npy", data: npy_f64("($np, 3)", fv) })
+            out.push(Member { name: "p.npy", data: npy_f64("($np, 3)", fp) })
+            out.push(Member { name: "t.npy", data: npy_i64("($nt, 3)", m.t) })
+            out.push(Member { name: "uv.npy", data: npy_f64("($nt, 3, 2)", m.uv) })
+            out.push(Member { name: "wi.npy", data: npy_i64("($np, 8)", swi) })
+            out.push(Member { name: "ww.npy", data: npy_f64("($np, 8)", sww) })
+            out.push(Member { name: "bones.npy", data: z[bm].data.clone() })
+            out.push(Member { name: "hide.npy", data: npy_f64("(0, 3)", none) })
+            write_npz(std.path.join(work, "ward/${tag}_sash.npz"), out)?
+            say("$np points, $nt triangles")?
+
+            // four views beside the drawing
+            let k = PIC * 4.0
+            let (vw, vh): (u64, u64) = (2560, ((HIGH - LOW) * k).to_u64())
+            let (hw, hh) = (vw / 2, vh / 2)
+            let sheet: Vec<u8> = Vec.filled((hw * 2 + 16) * hh * 4 * 3, 0)
+            let dn = vertex_normals(dp, dt, way)
+            let sn = vertex_normals(m.p, m.t, way)
+            let zero: Vec<u8> = Vec.filled(dt.len() / 3, 5)
+            let who: [str; 4] = ["front", "three", "side", "back"]
+            for q in 0..4u64 {
+                let f = View { w: vw, h: vh, z: Vec.filled(vw * vh, -1e9), id: Vec.filled(vw * vh, 0), rgb: Vec.filled(vw * vh * 3, 236.0) }
+                draw(mut f, q, k, dp, dn, dt, duv, zero, top)
+                draw(mut f, q, k, m.p, sn, m.t, m.uv, m.part, col)
+                let img = fitcli.read_png(std.path.join(work, "${review}/${subject}_body_${who[q]}.png"))?
+                if img.w < 640 || img.ch < 3 || img.h.to_f64() < 30.0 + HIGH * PIC { fail fitcli.CliError { msg: "invalid body review dimensions" } }
+                let y0 = (img.h.to_f64() - 30.0 - HIGH * PIC).to_u64()
+                let ph = ((HIGH - LOW) * PIC).to_u64()
+                let part: Vec<f64> = Vec.with_capacity(640 * ph * 3)
+                for y in 0..ph { for x in 0..640u64 { for c in 0..3u64 { part.push(img.data[((y0 + y) * img.w + x) * img.ch + c].to_f64()) } } }
+                let left_ = fitcli.resize_cubic(part, 640, ph, 3, hw, hh)
+                let right_ = fitcli.resize_area(f.rgb, vw, vh / 2 * 2, 3, hw, hh)
+                for y in 0..hh {
+                    for x in 0..hw {
+                        for c in 0..3u64 {
+                            let at = ((q * hh + y) * (hw * 2 + 16) + x) * 3 + c
+                            sheet[at] = fitcli.clamp_f64(left_[(y * hw + x) * 3 + c], 0.0, 255.0).to_u8()
+                            sheet[at + (hw + 16) * 3] = fitcli.clamp_f64(right_[(y * hw + x) * 3 + c], 0.0, 255.0).to_u8()
+                        }
+                    }
+                }
+                if q == 0 {
+                    let grey: Vec<f64> = Vec.with_capacity(640 * ph)
+                    for i in 0..(640 * ph) { grey.push((part[i * 3] + part[i * 3 + 1] + part[i * 3 + 2]) / 3.0) }
+                    let big = fitcli.resize_cubic(grey, 640, ph, 1, vw, vh)
+                    for (what, a, b) in [("bow and tails", 2u8, 4u8), ("tails", 2, 2), ("loops", 3, 3), ("knot", 4, 4)] {
+                        let d = against(f, k, big, a, b)
+                        let e: Vec<f64> = []
+                        let within: u64 = 0
+                        for i in 0..d.len() { e.push(d[i].abs()); if d[i].abs() <= 0.6 { within += 1 } }
+                        if e.len() == 0 { continue }
+                        let e2 = e.clone()
+                        say("front, $what: drawn line from our edge ${cm(fitcli.percentile_linear(mut e, 0.5))} half, ${cm(fitcli.percentile_linear(mut e2, 0.95))} 95%, ${within * 100 / d.len()}% within 0.6")?
+                    }
+                }
+                if q == 2 {
+                    // from the side: how far the bow stands before what is behind it, and daylight between them
+                    let light = 0.0
+                    let at_z = 0.0
+                    for y in 0..vh {
+                        let last: f64 = -1.0
+                        for x in 0..vw {
+                            let id = f.id[y * vw + x]
+                            if id == 0 { continue }
+                            if last >= 0.0 && x.to_f64() - last > 1.5 && x > vw / 2 { let g = (x.to_f64() - last) / k; if g > light { light = g; at_z = HIGH - y.to_f64() / k } }
+                            last = x.to_f64()
+
+                        }
+                        let zp = HIGH - y.to_f64() / k
+                        if y % (4.0 * k).to_u64() == (2.0 * k).to_u64() {
+                            let under = -99.0
+                            for i in 0..dress.nx { let c = high(dress, MX + i.to_f64() * MS, zp - LIFT); under = larger(under, c) }
+                            let edge = -99.0
+                            for x in 0..640u64 {
+                                let at = ((y / 4) * 640 + x) * 3
+                                if (part[at] - part[12]).abs() + (part[at + 1] - part[13]).abs() + (part[at + 2] - part[14]).abs() > 90.0 { edge = (x.to_f64() + 1.0 - 320.0) / PIC }
+                            }
+                            say("side at ${cm(zp)}: bow ${cm((last - vw.to_f64() * 0.5) / k)}, drawn $edge, dress ${cm(under - 1.6)}")?
+                        }
+                    }
+                    say("side: widest daylight between dress and bow ${cm(light)}, at ${cm(at_z)}")?
+                }
+            }
+            fitcli.write_png(std.path.join(work, "tmp/sash_look.png"), fitcli.Image { w: hw * 2 + 16, h: hh * 4, ch: 3, data: move sheet })?
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("sash error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("sash io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("sash utf8 error at $at"); 1 }
+        }
+    }
+}

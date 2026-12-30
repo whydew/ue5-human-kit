@@ -1,0 +1,154 @@
+namespace fitcli.likeface
+
+/// the mean of these points: how far it may lie from the drawing, and how far the points may lie each on its own (rms; 0 = not looked at)
+struct Part { name: str, limit: f64, each: f64, points: Vec<u64> }
+
+/// a distance (deg false) or the slope of the line between two points, in degrees
+struct Gap { name: str, limit: f64, deg: bool, a: u64, b: u64 }
+
+priv fn parts(three: bool) -> Vec<Part> {
+    let brow = if three { 0.15 } else { 0.1 }
+    [
+        Part { name: "left eye", limit: 0.06, each: 0.08, points: [33, 160, 159, 158, 133, 153, 145, 144] },
+        Part { name: "right eye", limit: 0.06, each: 0.08, points: [263, 387, 386, 385, 362, 380, 374, 373] },
+        Part { name: "mouth", limit: 0.05, each: 0.07, points: [61, 40, 37, 0, 267, 270, 291, 321, 314, 17, 84, 91, 13, 14] },
+        Part { name: "nose", limit: 0.08, each: 0.0, points: [1, 2, 4, 6, 49, 98, 129, 168, 197, 279, 327, 358] },
+        Part { name: "left brow", limit: brow, each: 0.0, points: [70, 63, 105, 66, 107, 46, 53, 52, 65, 55] },
+        Part { name: "right brow", limit: brow, each: 0.0, points: [300, 293, 334, 296, 336, 276, 283, 282, 295, 285] },
+        Part { name: "chin", limit: 0.15, each: 0.0, points: [152, 148, 377] }
+    ]
+}
+
+priv fn gaps() -> Vec<Gap> {
+    [
+        Gap { name: "gap between the eyes", limit: 0.08, deg: false, a: 133, b: 362 },
+        Gap { name: "width of the left eye", limit: 0.08, deg: false, a: 33, b: 133 },
+        Gap { name: "width of the right eye", limit: 0.08, deg: false, a: 362, b: 263 },
+        Gap { name: "opening of the left eye", limit: 0.05, deg: false, a: 159, b: 145 },
+        Gap { name: "opening of the right eye", limit: 0.05, deg: false, a: 386, b: 374 },
+        Gap { name: "thickness of the upper lip", limit: 0.05, deg: false, a: 0, b: 13 },
+        Gap { name: "thickness of the lower lip", limit: 0.05, deg: false, a: 14, b: 17 },
+        Gap { name: "nose to lip", limit: 0.07, deg: false, a: 2, b: 0 },
+        Gap { name: "lip to chin", limit: 0.1, deg: false, a: 17, b: 152 },
+        Gap { name: "width of the mouth", limit: 0.1, deg: false, a: 61, b: 291 },
+        Gap { name: "width of the nose", limit: 0.1, deg: false, a: 129, b: 358 },
+        Gap { name: "length of the nose", limit: 0.1, deg: false, a: 168, b: 2 },
+        Gap { name: "left brow to eye", limit: 0.1, deg: false, a: 105, b: 159 },
+        Gap { name: "right brow to eye", limit: 0.1, deg: false, a: 334, b: 386 },
+        Gap { name: "tilt of the left eye", limit: 1.5, deg: true, a: 33, b: 133 },
+        Gap { name: "tilt of the right eye", limit: 1.5, deg: true, a: 362, b: 263 },
+        Gap { name: "slope of the left brow", limit: 2.0, deg: true, a: 70, b: 107 },
+        Gap { name: "slope of the right brow", limit: 2.0, deg: true, a: 336, b: 300 }
+    ]
+}
+
+priv fn size(p: [f64], g: Gap) -> f64 {
+    let (dx, dy) = (p[g.b * 3] - p[g.a * 3], p[g.b * 3 + 1] - p[g.a * 3 + 1])
+    if g.deg { (-dy).atan2(dx) * 57.29577951 } else { (dx * dx + dy * dy).sqrt() }
+}
+
+/// The one turn, size and shift that lay the seen points best on the drawn ones: (cos, sin, x, y).
+/// Three rounds, in which points that miss by far count for less.
+pub fn lay(a: [f64], b: [f64], use_: [u64]) -> (f64, f64, f64, f64) {
+    let best: (f64, f64, f64, f64) = (1.0, 0.0, 0.0, 0.0)
+    let weight: Vec<f64> = []
+    for _ in 0..use_.len() { weight.push(1.0) }
+    for _ in 0..4 {
+        let ax: f64 = 0.0
+        let ay: f64 = 0.0
+        let bx: f64 = 0.0
+        let by: f64 = 0.0
+        let sum: f64 = 0.0
+        for i in 0..use_.len() {
+            let (p, q) = (use_[i] * 3, weight[i])
+            ax += a[p] * q; ay += a[p + 1] * q; bx += b[p] * q; by += b[p + 1] * q; sum += q
+        }
+        ax /= sum; ay /= sum; bx /= sum; by /= sum
+        let dot: f64 = 0.0
+        let cross: f64 = 0.0
+        let size: f64 = 0.0
+        for i in 0..use_.len() {
+            let (p, q) = (use_[i] * 3, weight[i])
+            let (ux, uy, vx, vy) = (b[p] - bx, b[p + 1] - by, a[p] - ax, a[p + 1] - ay)
+            dot += q * (ux * vx + uy * vy); cross += q * (ux * vy - uy * vx); size += q * (ux * ux + uy * uy)
+        }
+        let (c, s) = (dot / size, cross / size)
+        best = (c, s, ax - c * bx + s * by, ay - s * bx - c * by)
+        for i in 0..use_.len() {
+            let p = use_[i] * 3
+            let dx = c * b[p] - s * b[p + 1] + best.2 - a[p]
+            let dy = s * b[p] + c * b[p + 1] + best.3 - a[p + 1]
+            weight[i] = 1.0 / (1.0 + (dx * dx + dy * dy) / 0.0225).sqrt()
+        }
+    }
+    best
+}
+
+/// How far each part of the face lies from the drawing, in cm, on the finished pictures:
+/// likeface <points.bin>, 468 points of 3 numbers (x, y, 0) in cm; for each view first the drawing, then the picture.
+/// Laid over each other by eyes, nose and mouth only, so that a wrong jaw cannot hide in the fit.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 1 { std.sys.Stdio.eprintln("usage: likeface <points.bin>"); return 2 }
+            let all = fitcli.read_vec3_f32(args[0])?
+            let one: u64 = 468 * 3
+            let core: Vec<u64> = [1, 4, 2, 6, 33, 133, 159, 145, 263, 362, 386, 374, 61, 291, 0, 17, 13, 14, 168, 197, 49, 279, 98, 327]
+            if all.len() == 0 || all.len() % (2 * one) != 0 { fail fitcli.CliError { msg: "expected pairs of 468 points" } }
+            let bad: u64 = 0
+            for v in 0..all.len() / (2 * one) {
+                let a: Vec<f64> = []
+                let raw: Vec<f64> = []
+                for i in 0..one { a.push(all[2 * v * one + i]); raw.push(all[(2 * v + 1) * one + i]) }
+                let (c, s, x, y) = lay(a, raw, core)
+                let b: Vec<f64> = []
+                for i in 0..468u64 {
+                    b.push(c * raw[i * 3] - s * raw[i * 3 + 1] + x); b.push(s * raw[i * 3] + c * raw[i * 3 + 1] + y); b.push(0.0)
+                }
+                std.sys.Stdio.write_out("== ${if v == 0 { "front" } else { "three-quarter" }}, laid on the drawing at size ${fitcli.round_dec((c * c + s * s).sqrt(), 3.0)}\n")?
+                let sum: f64 = 0.0
+                let count: f64 = 0.0
+                for part in parts(v == 1) {
+                    let dx: f64 = 0.0
+                    let dy: f64 = 0.0
+                    let sq: f64 = 0.0
+                    for p in part.points {
+                        let (ex, ey) = (b[p * 3] - a[p * 3], b[p * 3 + 1] - a[p * 3 + 1])
+                        dx += ex; dy += ey; sq += ex * ex + ey * ey
+                    }
+                    let n = part.points.len().to_f64()
+                    dx /= n; dy /= n
+                    let d = (dx * dx + dy * dy).sqrt()
+                    let rms = (sq / n).sqrt()
+                    let miss = d > part.limit || (part.each > 0.0 && rms > part.each)
+                    if miss { bad += 1 }
+                    sum += (d / part.limit) * (d / part.limit); count += 1.0
+                    std.sys.Stdio.write_out("${if miss { "FAIL" } else { "ok  " }} ${part.name}: ${fitcli.round_dec(d, 2.0)} cm (allowed ${part.limit}), ${fitcli.round_dec(dx, 2.0)} to the right, ${fitcli.round_dec(-dy, 2.0)} up; each point ${fitcli.round_dec(rms, 2.0)}${if part.each > 0.0 { " (allowed ${part.each})" } else { "" }}\n")?
+                }
+                for g in gaps() {
+                    let (p, q) = (size(a, g), size(b, g))
+                    let miss = (q - p).abs() > g.limit
+                    if miss { bad += 1 }
+                    sum += ((q - p) / g.limit) * ((q - p) / g.limit); count += 1.0
+                    std.sys.Stdio.write_out("${if miss { "FAIL" } else { "ok  " }} ${g.name}: ${fitcli.round_dec(q, 2.0)}, drawn ${fitcli.round_dec(p, 2.0)} ${if g.deg { "deg" } else { "cm" }} (allowed ${g.limit})\n")?
+                }
+                for m in [61u64, 291u64] {
+                    let e = (b[m * 3 + 1] - b[13 * 3 + 1]) - (a[m * 3 + 1] - a[13 * 3 + 1])
+                    let miss = e.abs() > 0.04
+                    if miss { bad += 1 }
+                    sum += (e / 0.04) * (e / 0.04); count += 1.0
+                    std.sys.Stdio.write_out("${if miss { "FAIL" } else { "ok  " }} height of the ${if m == 61 { "left" } else { "right" }} corner of the mouth: ${fitcli.round_dec(-e, 2.0)} cm too high (allowed 0.04)\n")?
+                }
+                let whole = (sum / count).sqrt()
+                if whole > 0.6 { bad += 1 }
+                std.sys.Stdio.write_out("${if whole > 0.6 { "FAIL" } else { "ok  " }} all together: ${fitcli.round_dec(whole, 2.0)} of the limits (allowed 0.6)\n")?
+            }
+            std.sys.Stdio.write_out("${if bad == 0 { "ok  " } else { "FAIL" }} $bad measures too far off\n")?
+            if bad == 0 { 0 } else { 1 }
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("likeface error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("likeface io error at $path: $kind"); 1 }
+        }
+    }
+}

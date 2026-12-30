@@ -139,3 +139,24 @@ pub fn write_single_npz(path: str, member_name: str, payload: [u8]) needs { std.
     out.push_u16_le(0) // comment len
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
 }
+
+pub fn valid_who(who: str) -> bool {
+    if who.len() == 0 { return false }
+    let c0 = who.byte(0)
+    if !(c0 >= 'a' && c0 <= 'z') { return false }
+    for i in 1..who.len() {
+        let c = who.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+/// An outfit tag is a workshop ID followed by an underscore and two digits.
+pub fn valid_outfit(tag: str) -> bool {
+    let n = tag.len()
+    if n < 4 || tag.byte(n - 3) != '_' { return false }
+    for i in (n - 2)..n {
+        if tag.byte(i) < '0' || tag.byte(i) > '9' { return false }
+    }
+    valid_who(tag[0..(n - 3)])
+}

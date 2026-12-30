@@ -22,4 +22,9 @@ blood check && blood lint && \
     blood build fitcli.edges.main -o "$out/hd/edges$ext" && \
     blood build fitcli.sil2.main -o "$out/hd/sil2$ext" && \
     blood build fitcli.dress.main -o "$out/hd/dress$ext" && \
+    blood build fitcli.court.main -o "$out/court$ext" && \
+    blood build fitcli.sash.main -o "$out/sash$ext" && \
+    blood build fitcli.facepush.main -o "$out/facepush$ext" && \
+    blood build fitcli.seen.main -o "$out/seen$ext" && \
+    blood build fitcli.likeface.main -o "$out/likeface$ext" && \
     blood build fitcli.fit.main -o "$out/../fit$ext"

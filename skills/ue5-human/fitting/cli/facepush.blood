@@ -1,0 +1,121 @@
+namespace fitcli.facepush
+
+/// right and up of a camera that looks at her from `yaw`, `pitch` degrees
+priv fn axes(yaw: f64, pitch: f64) -> Vec<f64> {
+    let (y, p) = (yaw / 57.29577951, pitch / 57.29577951)
+    [y.cos(), -y.sin(), 0.0, -y.sin() * p.sin(), -y.cos() * p.sin(), p.cos()]
+}
+
+/// solves the 3 by 3 system m x = r
+priv fn solve(m: [f64], r: [f64]) -> (f64, f64, f64) {
+    let c0 = m[4] * m[8] - m[5] * m[7]
+    let c1 = m[5] * m[6] - m[3] * m[8]
+    let c2 = m[3] * m[7] - m[4] * m[6]
+    let det = m[0] * c0 + m[1] * c1 + m[2] * c2
+    (
+        (r[0] * c0 + m[1] * (m[5] * r[2] - r[1] * m[8]) + m[2] * (r[1] * m[7] - m[4] * r[2])) / det,
+        (m[0] * (r[1] * m[8] - m[5] * r[2]) + r[0] * c1 + m[2] * (m[3] * r[2] - r[1] * m[6])) / det,
+        (m[0] * (m[4] * r[2] - r[1] * m[7]) + m[1] * (r[1] * m[6] - m[3] * r[2]) + r[0] * c2) / det
+    )
+}
+
+/// Moves her features to where the drawing has them, by the misses likeface measures, as one more lattice in heads/<who>.json:
+/// facepush <points.bin> <landmarks.bin> <heads dir> <posture.json> <who> <yaw> <pitch> <yaw3> <pitch3> [strength] [weight of the three-quarter view]
+/// landmarks.bin: where the 468 points lie on her, standing (likeness3.py writes it)
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 9 { std.sys.Stdio.eprintln("usage: facepush <points.bin> <landmarks.bin> <heads dir> <posture.json> <who> <yaw> <pitch> <yaw3> <pitch3> [strength] [three]"); return 2 }
+            if !fitcli.valid_who(args[4]) { fail fitcli.CliError { msg: "invalid workshop ID" } }
+            let n: Vec<f64> = []
+            for i in 5..args.len() { n.push(std.num.parse_f64(args[i]) catch { _ => fail fitcli.CliError { msg: "not a number: ${args[i]}" } }) }
+            let strength = if n.len() > 4 { n[4] } else { 0.9 }
+            let three = if n.len() > 5 { n[5] } else { 0.35 }
+            let all = fitcli.read_vec3_f32(args[0])?
+            let at = fitcli.read_vec3_f32(args[1])?
+            let one: u64 = 468 * 3
+            if all.len() < 4 * one || at.len() < one { fail fitcli.CliError { msg: "expected two pairs of 468 points and 468 landmarks" } }
+            let core: Vec<u64> = [1, 4, 2, 6, 33, 133, 159, 145, 263, 362, 386, 374, 61, 291, 0, 17, 13, 14, 168, 197, 49, 279, 98, 327]
+            // eyes, nose, mouth, chin; then the brows, of which the fringe hides one
+            let use_: Vec<u64> = [
+                33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7,
+                263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249,
+                1, 2, 4, 5, 6, 98, 327, 129, 358, 49, 279, 48, 278, 168, 197, 195,
+                61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 13, 14,
+                152, 148, 377, 176, 400, 199, 200, 18, 164,
+                300, 293, 334, 296, 336, 276, 283, 282, 295, 285, 70, 63, 105, 66, 107, 46, 53, 52, 65, 55
+            ]
+            let move_: Vec<f64> = []
+            let error: Vec<Vec<f64>> = []
+            for v in 0..2u64 {
+                let a: Vec<f64> = []
+                let b: Vec<f64> = []
+                for i in 0..one { a.push(all[2 * v * one + i]); b.push(all[(2 * v + 1) * one + i]) }
+                let (c, s, x, y) = fitcli.likeface.lay(a, b, core)
+                let e: Vec<f64> = []
+                for i in 0..468u64 {
+                    e.push(a[i * 3] - (c * b[i * 3] - s * b[i * 3 + 1] + x))
+                    e.push(-(a[i * 3 + 1] - (s * b[i * 3] + c * b[i * 3 + 1] + y)))
+                }
+                error.push(move e)
+            }
+            let ax: Vec<Vec<f64>> = [axes(n[0], n[1]), axes(n[2], n[3])]
+            let most: f64 = 0.0
+            for u in 0..use_.len() {
+                let i = use_[u]
+                let brow = u >= use_.len() - 20
+                let hidden = u >= use_.len() - 10
+                // little trust in depth: her profile is right already
+                let m: Vec<f64> = [0.12, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.12]
+                let r: Vec<f64> = [0.0, 0.0, 0.0]
+                for v in 0..2u64 {
+                    let w = (if v == 0 { 1.0 } else { three }) * (if hidden { 0.3 } else if brow && v == 1 { 0.5 } else { 1.0 })
+                    for q in 0..2u64 {
+                        for j in 0..3u64 {
+                            for k in 0..3u64 { m[j * 3 + k] += w * ax[v][q * 3 + j] * ax[v][q * 3 + k] }
+                            r[j] += w * ax[v][q * 3 + j] * error[v][i * 2 + q]
+                        }
+                    }
+                }
+                let (dx, dy, dz) = solve(m, r)
+                let len = (dx * dx + dy * dy + dz * dz).sqrt()
+                let k = strength * (if len > 0.35 { 0.35 / len } else { 1.0 })
+                if len > most { most = len }
+                move_.push(dx * k); move_.push(dy * k); move_.push(dz * k)
+            }
+            let step = 0.35
+            let (nx, ny, nz) = (39u64, 30u64, 54u64)
+            let (ox, oy, oz) = (-6.65f64, at[4 * 3 + 1] - 7.0, at[168 * 3 + 2] - 13.5)
+            let grid: Vec<f64> = Vec.with_capacity(nx * ny * nz * 3)
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    for iz in 0..nz {
+                        let (x, y, z) = (ox + step * ix.to_f64(), oy + step * iy.to_f64(), oz + step * iz.to_f64())
+                        let sum: f64 = 0.15
+                        let gx: f64 = 0.0
+                        let gy: f64 = 0.0
+                        let gz: f64 = 0.0
+                        for u in 0..use_.len() {
+                            let p = use_[u] * 3
+                            let (ex, ey, ez) = (x - at[p], (y - at[p + 1]) * 0.5, z - at[p + 2])
+                            let w = (-(ex * ex + ey * ey + ez * ez) / (2.0 * 0.42 * 0.42)).exp()
+                            sum += w; gx += w * move_[u * 3]; gy += w * move_[u * 3 + 1]; gz += w * move_[u * 3 + 2]
+                        }
+                        // nothing at the rim of the lattice
+                        let rim = if ix == 0 || iy == 0 || iz == 0 || ix + 1 == nx || iy + 1 == ny || iz + 1 == nz { 0.0 } else { 1.0 }
+                        grid.push(rim * gx / sum); grid.push(rim * gy / sum); grid.push(rim * gz / sum)
+                    }
+                }
+            }
+            fitcli.append_push3(".", args[4], args[2], args[3], ox, oy, oz, step, nx, ny, nz, grid)?
+            std.sys.Stdio.write_out("largest miss on her ${fitcli.round_dec(most, 2.0)} cm\n")?
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("facepush error: $msg"); 1 }
+            std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("facepush json error at $at: expected $expected"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("facepush utf8 error at $at"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("facepush io error at $path: $kind"); 1 }
+        }
+    }
+}

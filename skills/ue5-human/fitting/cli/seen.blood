@@ -1,0 +1,116 @@
+namespace fitcli.seen
+
+struct Half { mask: Vec<u8>, w: u64, h: u64 }
+
+/// one half of a pair picture, everything that is not its background
+priv fn half(img: fitcli.Image, x0: u64, w: u64, thr: i32) -> Half {
+    let mask: Vec<u8> = Vec.with_capacity(w * img.h)
+    for y in 0..img.h {
+        for x in 0..w {
+            let p = (y * img.w + x0 + x) * img.ch
+            let q = (4 * img.w + x0 + 4) * img.ch
+            let d: i32 = 0
+            for c in 0..3u64 { d += (img.data[p + c].to_i32() - img.data[q + c].to_i32()).abs() }
+            mask.push(if d > thr { 1 } else { 0 })
+        }
+    }
+    Half { mask, w, h: img.h }
+}
+
+/// left and right end of every run of at least 12 pixels in the row at height z
+priv fn edges(m: Half, z: f64, k: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let y = (m.h.to_f64() - 30.0 - z * k).to_u64()
+    if y >= m.h { return out }
+    let start: u64 = 0
+    let inside = false
+    for x in 0..m.w {
+        let on = m.mask[y * m.w + x] != 0
+        if on && !inside { inside = true; start = x }
+        if !on && inside {
+            inside = false
+            if x - start >= 12 { out.push(start.to_f64() / k); out.push(x.to_f64() / k) }
+        }
+    }
+    out
+}
+
+/// the same over the rows within 0.7 cm, averaged where they agree on the number of parts; empty where they do not
+priv fn even(m: Half, z: f64, k: f64) -> Vec<f64> {
+    let sum = edges(m, z, k)
+    let n: f64 = 1.0
+    for i in 1..6u64 {
+        for s in [-1.0f64, 1.0f64] {
+            let e = edges(m, z + s * 0.14 * i.to_f64(), k)
+            if e.len() != sum.len() { return [] }
+            for j in 0..e.len() { sum[j] += e[j] }
+            n += 1.0
+        }
+    }
+    for j in 0..sum.len() { sum[j] /= n }
+    sum
+}
+
+/// Compares the finished pictures, edge by edge, with the drawing beside them:
+/// seen <pair.png> <height_cm> [low] [high] [limit_cm] [kink_cm]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: seen <pair.png> <height_cm> [low] [high] [limit_cm] [kink_cm]")
+                return 2
+            }
+            let v: Vec<f64> = [170.0, 1.0, 60.0, 0.4, 0.35]
+            for i in 1..args.len() {
+                if i <= v.len() { v[i - 1] = std.num.parse_f64(args[i]) catch { _ => fail fitcli.CliError { msg: "expected a numeric argument" } } }
+            }
+            let img = fitcli.read_png(args[0])?
+            if img.w < 26 || img.ch < 3 || img.h <= 60 || v[0] <= 0.0 || v[2] < v[1] { fail fitcli.CliError { msg: "invalid pair dimensions or height" } }
+            let w = (img.w - 16) / 2
+            let k = (img.h.to_f64() - 60.0) / v[0]
+            let a = half(img, 0, w, 90)
+            let b = half(img, w + 16, w, 60)
+            // one shift for the whole figure is only how the two pictures were laid side by side
+            let all: Vec<f64> = []
+            for i in 2..160u64 {
+                let (e, f) = (even(a, i.to_f64(), k), even(b, i.to_f64(), k))
+                if e.len() == f.len() { for j in 0..e.len() { all.push(f[j] - e[j]) } }
+            }
+            let shift = if all.len() > 0 { fitcli.percentile_linear(mut all, 0.5) } else { 0.0 }
+            let bad: u64 = 0
+            let worst = 0.0
+            let n = ((v[2] - v[1]) + 1.0).to_u64()
+            for i in 0..n {
+                let z = v[1] + i.to_f64()
+                let (e, f) = (even(a, z, k), even(b, z, k))
+                if e.len() == 0 || f.len() == 0 { continue }
+                if e.len() != f.len() {
+                    std.sys.Stdio.write_out("$z cm: ${e.len() / 2} parts drawn, ${f.len() / 2} seen\n")?
+                    continue
+                }
+                let (e0, f0) = (even(a, z - 3.0, k), even(b, z - 3.0, k))
+                let (e1, f1) = (even(a, z + 3.0, k), even(b, z + 3.0, k))
+                let row = ""
+                for j in 0..e.len() {
+                    let d = f[j] - e[j] - shift
+                    if d.abs() > worst { worst = d.abs() }
+                    let off = d.abs() > v[3]
+                    let bend = 0.0
+                    if e0.len() == e.len() && e1.len() == e.len() && f0.len() == e.len() && f1.len() == e.len() {
+                        bend = (f0[j] + f1[j] - 2.0 * f[j]) - (e0[j] + e1[j] - 2.0 * e[j])
+                    }
+                    let kink = bend.abs() > v[4]
+                    if off || kink { bad += 1 }
+                    row = "$row  ${fitcli.round_dec(d, 2.0)}${if off { "!" } else { "" }}${if kink { " kink ${fitcli.round_dec(bend, 2.0)}" } else { "" }}"
+                }
+                std.sys.Stdio.write_out("$z cm:$row\n")?
+            }
+            std.sys.Stdio.write_out("${if bad == 0 { "ok  " } else { "FAIL" }} $bad places, worst ${fitcli.round_dec(worst, 2.0)} cm (+ is to the right of the drawing, edges from left to right; picture shifted by ${fitcli.round_dec(shift, 2.0)})\n")?
+            if bad == 0 { 0 } else { 1 }
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("seen error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("seen io error at $path: $kind"); 1 }
+        }
+    }
+}

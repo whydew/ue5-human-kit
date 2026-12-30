@@ -92,8 +92,8 @@ pub fn main() -> u8 {
             while ai < args.len() {
                 if ai + 1 < args.len() && args[ai] == "--work" { work = args[ai + 1].clone(); ai += 2 }
                 else {
-                    if pos_idx == 0 { h_cm = std.num.parse_f64(args[ai]) catch { _ => 174.5 } }
-                    else if pos_idx == 1 { low_z = std.num.parse_f64(args[ai]) catch { _ => -4.2 } }
+                    if pos_idx == 0 { h_cm = std.num.parse_f64(args[ai]) catch { _ => fail fitcli.CliError { msg: "expected a numeric argument" } } }
+                    else if pos_idx == 1 { low_z = std.num.parse_f64(args[ai]) catch { _ => fail fitcli.CliError { msg: "expected a numeric argument" } } }
                     pos_idx += 1
                     ai += 1
                 }

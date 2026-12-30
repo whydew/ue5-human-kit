@@ -155,7 +155,7 @@ pub fn main() -> u8 {
                 let faces_left = false
                 let sides_clear = true
                 let rp = std.path.join(work, "roster/$who.py")
-                let rtxt = std.sys.Fs.read_text(rp) catch { std.sys.IoError { .. } => "", _ => ? }
+                let rtxt = if std.sys.Fs.exists(rp)? { std.sys.Fs.read_text(rp)? } else { "" }
                 if rtxt.len() > 0 {
                     let rdoc = fitcli.parse_py_or_json(rtxt)?
                     if rdoc.get_view("faces_left") is .Some(v) { if v.as_bool() is .Some(b) { faces_left = b } }
