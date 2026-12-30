@@ -40,6 +40,19 @@ nrm = unit(BN[FT].mean(1))
 skull = ((nrm * unit(cen - [0, 1.5, 3]))[:].sum(1) > 0.35) & (
     np.hypot(cen[:, 0], cen[:, 1] - 1.5) < S.get("skull", 10.5)
 )  # no ears, no inner surfaces
+# the face mesh has sockets and a mouth inside: hair that starts there shoots out at the ears
+_c = np.array([0, 1.5, 3.0])
+_q = FV - ORI - _c
+_r = np.linalg.norm(_q, axis=1)
+
+
+def outer(p):
+    q = p - _c
+    near = cKDTree(unit(_q)).query(unit(q), k=600, workers=-1)[1]
+    return np.linalg.norm(q, axis=1) > 0.72 * _r[near].max(1)
+
+
+skull &= outer(cen)
 line = np.array(S.get("line", LINE), float)
 hl = lambda p: np.interp(np.degrees(np.arctan2(np.abs(p[:, 0]), p[:, 1] - 1.0)), line[:, 0], line[:, 1])
 

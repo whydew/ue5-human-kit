@@ -2811,7 +2811,7 @@ def outfit(nn):
         fb = cover(g, F(P, NP, W, B))
         hide = (
             (fb > 0.8)
-            & (B[:, 2] > max(z0 - 2, g.get("skirt", 0) - (7 if "skirt" in g else 0)))
+            & (B[:, 2] > max(z0 - 2, g.get("skirt", 0) - (g.get("skirthide", 7) if "skirt" in g else 0)))
             & (B[:, 2] < z1 + 2)
         )
         top = np.argsort(-X["w"], 1)[:, :8]

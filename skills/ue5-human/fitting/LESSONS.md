@@ -30,6 +30,11 @@ Steps 2 to 4 are measured, so finish them by number and spend reviewers on 5 to 
 - **Rigging fails.** Epic's server refuses now and then. The build step retries.
 - **Unreal dies.** Another program was on the graphics card, or several pictures with dense hair rendered at once. Take one picture at a time and keep other programs off the card. Run at most two paint jobs together, about 5 GB each.
 
+- **Garments sewn side by side (`ONLY=top` and so on) do not fit each other yet.** Tights cover the shoes and show at the hips. Run `wardrobe.py . <who> look <nn>` after sewing and before the FBX export: it tucks the tights into the shoes and under the skirt.
+- **Ears and crown too high from the front, but right from the side.** Look at the front pitch in `views_<who>.json` before touching the head: a solved pitch of 13 degrees looked down on her and also made the face broad. Setting it to 4 cured it.
+- **A script stops for a missing file.** Order that works: `lm.py` before the solve; an empty `cloth/<who>_under.txt` before the dump; `seg_fix.py` after `ward_seg.py`; `hd/masks.py` before the groom; `iris.py` before dressing.
+- **Hair shooting out at the ears.** The strands start on sockets inside the head. `outer()` in `groom.py` removes most of them, not all: this is still open.
+
 ## Checks before anyone sees her
 
 Every fault the user points out by hand becomes a check here, so that nobody has to point it out twice. This holds for every character.
