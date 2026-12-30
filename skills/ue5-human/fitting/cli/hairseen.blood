@@ -1,0 +1,160 @@
+namespace fitcli.hairseen
+
+struct View { x0: u64, w: u64, h: u64, k: f64, eye: f64, mid: f64 }
+
+/// one view of the drawn (top) or made (bottom) hair; a place counts as hair when most of the 0.3 cm round it is hair, so that single strands are no edge
+priv fn part(img: fitcli.Image, v: View, y0: u64, solid: bool) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(v.w * v.h)
+    for y in 0..v.h { for x in 0..v.w { raw.push(if img.data[((y0 + y) * img.w + v.x0 + x) * img.ch] > 100 { 1 } else { 0 }) } }
+    if !solid { return raw }
+    let r = (0.15 * v.k).to_i64()
+    let sum: Vec<i64> = Vec.filled((v.w + 1) * (v.h + 1), 0)
+    for y in 0..v.h {
+        let row: i64 = 0
+        for x in 0..v.w {
+            row += raw[y * v.w + x].to_i64()
+            sum[(y + 1) * (v.w + 1) + x + 1] = sum[y * (v.w + 1) + x + 1] + row
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(v.w * v.h)
+    for y in 0..v.h {
+        for x in 0..v.w {
+            let (a, b) = (fitcli.clamp_i64(x.to_i64() - r, 0, v.w.to_i64()).to_u64(), fitcli.clamp_i64(x.to_i64() + r + 1, 0, v.w.to_i64()).to_u64())
+            let (c, d) = (fitcli.clamp_i64(y.to_i64() - r, 0, v.h.to_i64()).to_u64(), fitcli.clamp_i64(y.to_i64() + r + 1, 0, v.h.to_i64()).to_u64())
+            let n = sum[d * (v.w + 1) + b] - sum[c * (v.w + 1) + b] - sum[d * (v.w + 1) + a] + sum[c * (v.w + 1) + a]
+            out.push(if 2 * n > ((b - a) * (d - c)).to_i64() { 1 } else { 0 })
+        }
+    }
+    out
+}
+
+priv fn from_mid(v: View, x: u64) -> f64 { (x.to_f64() - v.mid) / v.k }
+
+/// cm from her middle: outline left, face opening left, face opening right, outline right; NaN where there is none. The opening is the longest bare run between the two outlines
+priv fn edges(m: [u8], v: View, z: f64) -> Vec<f64> {
+    let none = 0.0 / 0.0
+    let out: Vec<f64> = [none, none, none, none]
+    let yy = v.eye - z * v.k
+    if yy < 0.0 || yy >= v.h.to_f64() { return out }
+    let y = yy.to_u64()
+    let (first, last) = (v.w, 0u64)
+    for x in 0..v.w { if m[y * v.w + x] != 0 { if first == v.w { first = x }; last = x } }
+    if first == v.w { return out }
+    out[0] = from_mid(v, first); out[3] = from_mid(v, last)
+    let (best, start) = (0u64, first)
+    for x in first..last + 1 {
+        if m[y * v.w + x] == 0 { continue }
+        if x > start + 1 && x - start > best && (x - start).to_f64() > 1.0 * v.k { best = x - start; out[1] = from_mid(v, start); out[2] = from_mid(v, x) }
+        start = x
+    }
+    out
+}
+
+/// height above her eyes at which the hair over a column of the face ends, looking up from 2 cm below them
+priv fn fringe(m: [u8], v: View, c: f64) -> f64 {
+    let x = v.mid + c * v.k
+    if x < 0.0 || x >= v.w.to_f64() { return 0.0 / 0.0 }
+    let y = (v.eye + 2.0 * v.k).to_u64()
+    if m[y * v.w + x.to_u64()] != 0 { return 0.0 / 0.0 }
+    while y > 0 && m[y * v.w + x.to_u64()] == 0 { y -= 1 }
+    if y == 0 { return 0.0 / 0.0 }
+    (v.eye - y.to_f64()) / v.k
+}
+
+priv fn num(q: std.json.Value, i: u64) -> f64 fails { fitcli.CliError } { (q.at_view(i) ?? fail fitcli.CliError { msg: "short view" }).as_f64() ?? 0.0 }
+
+/// Compares the hair the groom made with the drawn hair, view by view:
+/// hairseen <try_m.png> <try.json> [edge_cm] [kink_cm] [lowest_cm]
+/// Outline and face opening every centimetre of height, how evenly they run, the line of the fringe, holes and strays.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 { std.sys.Stdio.eprintln("usage: hairseen <try_m.png> <try.json> [edge_cm] [kink_cm] [lowest_cm]"); return 2 }
+            let lim: Vec<f64> = [0.4, 0.35, -18.0]
+            for i in 2..args.len() { if i < 5 { lim[i - 2] = std.num.parse_f64(args[i]) catch { _ => lim[i - 2] } } }
+            let img = fitcli.read_png(args[0])?
+            let doc = std.json.Value.parse(std.sys.Fs.read_text(args[1])?)?
+            let half = img.h / 2
+            let x0: u64 = 0
+            let bad: u64 = 0
+            for i in 0..doc.len() {
+                let q = doc.at_view(i) ?? fail fitcli.CliError { msg: "bad view" }
+                let name = ["front", "three-quarter", "side"][if i < 3 { i } else { 2 }]
+                let v = View { x0, w: num(q, 1)?.to_u64(), h: num(q, 2)?.to_u64(), k: num(q, 3)?, eye: num(q, 4)?, mid: num(q, 5)? }
+                x0 += v.w
+                let (d, m, thin, drawn) = (part(img, v, 0, true), part(img, v, half, true), part(img, v, half, false), part(img, v, 0, false))
+                let here: u64 = 0
+                std.sys.Stdio.write_out("$name: + is to the right of the drawing; outline left, opening left, opening right, outline right\n")?
+                let steps = (13.0 - lim[2]).to_u64()
+                for s in 0..steps {
+                    let z = 12.0 - s.to_f64()
+                    let (a, b) = (edges(d, v, z), edges(m, v, z))
+                    let (a0, b0, a1, b1) = (edges(d, v, z - 1.5), edges(m, v, z - 1.5), edges(d, v, z + 1.5), edges(m, v, z + 1.5))
+                    let row = ""
+                    let hit = false
+                    for j in 0..4u64 {
+                        let e = b[j] - a[j]
+                        if e.is_nan() {
+                            if a[j].is_nan() && b[j].is_nan() { row = "$row     -" } else { row = "$row  ${if a[j].is_nan() { "extra" } else { "missing" }}"; if j == 1 { hit = true; here += 1 } }
+                            continue
+                        }
+                        let bend = (b0[j] + b1[j] - 2.0 * b[j]) - (a0[j] + a1[j] - 2.0 * a[j])
+                        let (off, kink) = (e.abs() > lim[0], !bend.is_nan() && bend.abs() > lim[1])
+                        if off || kink { hit = true; here += 1 }
+                        row = "$row  ${fitcli.round_dec(e, 2.0)}${if off { "!" } else { "" }}${if kink { " kink ${fitcli.round_dec(bend, 2.0)}" } else { "" }}"
+                    }
+                    if hit { std.sys.Stdio.write_out("  $z cm:$row\n")? }
+                }
+                if i < 2 {
+                    let row = ""
+                    for s in 0..15u64 {
+                        let c = s.to_f64() - 7.0
+                        let e = fringe(m, v, c) - fringe(d, v, c)
+                        if e.is_nan() { continue }
+                        if e.abs() > lim[0] { here += 1 }
+                        row = "$row  $c: ${fitcli.round_dec(e, 2.0)}${if e.abs() > lim[0] { "!" } else { "" }}"
+                    }
+                    std.sys.Stdio.write_out("  fringe, higher than drawn, by column:$row\n")?
+                }
+                // holes: bare places inside the hair that the drawing fills
+                let bare: Vec<u8> = Vec.with_capacity(v.w * v.h)
+                for p in 0..v.w * v.h { bare.push(if thin[p] == 0 && drawn[p] != 0 { 1 } else { 0 }) }
+                let low = fitcli.clamp_i64((v.eye - lim[2] * v.k).to_i64(), 0, v.h.to_i64()).to_u64()
+                let (n, lab, stats) = fitcli.cc2d_stats(bare, v.w, v.h, 4)
+                let _ = n
+                let edge: Vec<bool> = Vec.filled(stats.len() / 5 + 1, false)
+                for y in 1..v.h - 1 { for x in 1..v.w - 1 {
+                    let p = y * v.w + x
+                    if bare[p] == 0 { continue }
+                    if y >= low || (thin[p - 1] == 0 && drawn[p - 1] == 0) || (thin[p + 1] == 0 && drawn[p + 1] == 0) || (thin[p - v.w] == 0 && drawn[p - v.w] == 0) || (thin[p + v.w] == 0 && drawn[p + v.w] == 0) { edge[lab[p].to_u64()] = true }
+                } }
+                let holes: u64 = 0
+                for l in 1..stats.len() / 5 {
+                    let area = stats[l * 5 + 4].to_f64() / v.k / v.k
+                    if edge[l] || area < 0.03 { continue }
+                    holes += 1
+                    if holes <= 6 { std.sys.Stdio.write_out("  hole of ${fitcli.round_dec(area, 2.0)} cm2, ${fitcli.round_dec((stats[l * 5].to_f64() + stats[l * 5 + 2].to_f64() / 2.0 - v.mid) / v.k, 1.0)} right of her middle, ${fitcli.round_dec((v.eye - stats[l * 5 + 1].to_f64() - stats[l * 5 + 3].to_f64() / 2.0) / v.k, 1.0)} above her eyes\n")? }
+                }
+                here += holes
+                // strays: made strands that stand clear of the solid hair, made or drawn
+                let far = (0.35 * v.k).to_u64() * 2 + 1
+                let near = fitcli.morph_u8(m, v.w, v.h, far, far, true)
+                let near_d = fitcli.morph_u8(d, v.w, v.h, far, far, true)
+                let stray: u64 = 0
+                for p in 0..v.w * low { if thin[p] != 0 && near[p] == 0 && near_d[p] == 0 { stray += 1 } }
+                let len = stray.to_f64() / v.k
+                if len > 5.0 { here += 1 }
+                std.sys.Stdio.write_out("  $name: $here faults, $holes holes, about ${fitcli.round_dec(len, 0.0)} cm of stray strands\n")?
+                bad += here
+            }
+            std.sys.Stdio.write_out("${if bad == 0 { "ok  " } else { "FAIL" }} $bad places\n")?
+            if bad == 0 { 0 } else { 1 }
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("hairseen error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("hairseen io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("hairseen utf8 error at $at"); 1 }
+            std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("hairseen json error at $at: expected $expected"); 1 }
+        }
+    }
+}

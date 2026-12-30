@@ -27,4 +27,5 @@ blood check && blood lint && \
     blood build fitcli.facepush.main -o "$out/facepush$ext" && \
     blood build fitcli.seen.main -o "$out/seen$ext" && \
     blood build fitcli.likeface.main -o "$out/likeface$ext" && \
+    blood build fitcli.hairseen.main -o "$out/hairseen$ext" && \
     blood build fitcli.fit.main -o "$out/../fit$ext"
