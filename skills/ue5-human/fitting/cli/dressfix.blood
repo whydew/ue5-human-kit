@@ -1,0 +1,543 @@
+/// Tidies a finished dress in place: even sleeves, cuffs clear of the wrist, broad soft skirt folds, a hem that hangs lower
+/// in the middle. x to her side, y forwards, z up, in centimetres of the standing pose.
+namespace fitcli.dressfix
+
+const NA: u64 = 720
+const NH: u64 = 200
+const H0: f64 = 65.0
+const DH: f64 = 0.2
+const YC: f64 = 3.0
+const PI: f64 = 3.14159265358979
+
+priv fn st(a: f64, b: f64, v: f64) -> f64 { fitcli.smoothstep(a, b, v) }
+priv fn curve(t: [f64], v: [f64], at: f64) -> f64 {
+    fitcli.pchip_eval(t, v, fitcli.pchip_slopes(t, v), fitcli.clamp_f64(at, t[0], t[t.len() - 1]))
+}
+
+/// a field over direction (closed) and height
+priv fn look(m: [f64], a: f64, z: f64) -> f64 {
+    let q = (a + PI) / (2.0 * PI) * NA.to_f64()
+    let i = q.floor().to_u64() % NA
+    let u = q - q.floor()
+    let h = fitcli.clamp_f64((z - H0) / DH, 0.0, (NH - 1).to_f64() - 0.001)
+    let j = h.floor().to_u64()
+    let v = h - j.to_f64()
+    let i1 = (i + 1) % NA
+    (m[j * NA + i] * (1.0 - u) + m[j * NA + i1] * u) * (1.0 - v) + (m[(j + 1) * NA + i] * (1.0 - u) + m[(j + 1) * NA + i1] * u) * v
+}
+
+/// weighted means of what fell into the cells, evened by sa cells round her and sh cells of height
+priv fn evened(sum: [f64], n: [f64], sa: f64, sh: f64) -> Vec<f64> {
+    let a: Vec<f64> = Vec.with_capacity(sum.len())
+    let b: Vec<f64> = Vec.with_capacity(sum.len())
+    let ra = (sa * 3.0).ceil().to_i64()
+    let ga: Vec<f64> = []
+    for e in (-ra)..(ra + 1) { ga.push(if sa > 0.0 { (-0.5 * (e.to_f64() / sa) * (e.to_f64() / sa)).exp() } else { 1.0 }) }
+    let w = NA.to_i64()
+    for j in 0..NH {
+        for i in 0..w {
+            let s: f64 = 0.0
+            let c: f64 = 0.0
+            for e in (-ra)..(ra + 1) {
+                let k = j * NA + ((i + e + 4 * w) % w).to_u64()
+                let g = ga[(e + ra).to_u64()]
+                s += g * sum[k]
+                c += g * n[k]
+            }
+            a.push(s)
+            b.push(c)
+        }
+    }
+    let rh = (sh * 3.0).ceil().to_i64()
+    let gh: Vec<f64> = []
+    for e in (-rh)..(rh + 1) { gh.push(if sh > 0.0 { (-0.5 * (e.to_f64() / sh) * (e.to_f64() / sh)).exp() } else { 1.0 }) }
+    let out: Vec<f64> = Vec.with_capacity(sum.len())
+    for j in 0..NH.to_i64() {
+        for i in 0..NA {
+            let s: f64 = 0.0
+            let c: f64 = 0.0
+            for e in (-rh)..(rh + 1) {
+                if j + e < 0 || j + e >= NH.to_i64() { continue }
+                let k = (j + e).to_u64() * NA + i
+                let g = gh[(e + rh).to_u64()]
+                s += g * a[k]
+                c += g * b[k]
+            }
+            out.push(if c > 0.000001 { s / c } else { 0.0 })
+        }
+    }
+    out
+}
+
+/// n rounds of drawing every value towards the mean of its neighbours
+priv fn calm(mut d: Vec<f64>, at: [u64], to: [u64], n: u64) {
+    for _ in 0..n {
+        let q = d.clone()
+        for i in 0..d.len() {
+            let c = at[i + 1] - at[i]
+            if c == 0 { continue }
+            let s: f64 = 0.0
+            for j in at[i]..at[i + 1] { s += q[to[j]] }
+            d[i] = 0.5 * q[i] + 0.5 * s / c.to_f64()
+        }
+    }
+}
+
+priv fn smoothed(v: [f64], sigma: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        let (s, c) = (0.0f64, 0.0f64)
+        for j in 0..v.len() {
+            let q = (j.to_f64() - i.to_f64()) / sigma
+            let g = (-0.5 * q * q).exp()
+            s += g * v[j]
+            c += g
+        }
+        out.push(s / c)
+    }
+    out
+}
+
+priv fn deep(m: [f64], i: u64, j: u64) -> f64 { m[j * NA + i % NA] }
+
+priv fn widest(p: [f64], arm: [f64], z: f64) -> [f64; 4] {
+    let o: [f64; 4] = [99.0, -99.0, 99.0, -99.0]
+    for i in 0..arm.len() {
+        if arm[i] > 0.1 || (p[i * 3 + 2] - z).abs() > 0.4 { continue }
+        o[0] = o[0].min(p[i * 3])
+        o[1] = o[1].max(p[i * 3])
+        o[2] = o[2].min(p[i * 3 + 1])
+        o[3] = o[3].max(p[i * 3 + 1])
+    }
+    o
+}
+
+/// lays the lower edge of a cuff in one plane across the forearm, whose upward direction is `d`
+priv fn level(mut p: Vec<f64>, pick: [u64], d: [f64; 3], plane: f64) {
+    let y: f64 = 0.0
+    let s: Vec<f64> = []
+    for i in pick {
+        s.push(p[i * 3] * d[0] + p[i * 3 + 1] * d[1] + p[i * 3 + 2] * d[2])
+        y += p[i * 3 + 1] / pick.len().to_f64()
+    }
+    let l = (d[0] * d[0] + d[2] * d[2]).sqrt()
+    let a: Vec<f64> = []
+    let zm: f64 = 0.0
+    for i in pick { zm += (p[i * 3] * d[2] - p[i * 3 + 2] * d[0]) / l / pick.len().to_f64() }
+    for i in pick { a.push(((p[i * 3] * d[2] - p[i * 3 + 2] * d[0]) / l - zm).atan2(p[i * 3 + 1] - y)) }
+    let by: Vec<f64> = []
+    for i in 0..pick.len() {
+        let (q, c) = (0.0f64, 0.0f64)
+        for j in 0..pick.len() {
+            let w = (a[i] - a[j]).abs()
+            let w = if w > PI { 2.0 * PI - w } else { w }
+            if w > 0.6 { continue }
+            let g = (-0.5 * (w / 0.13) * (w / 0.13) - 9.0 * (s[j] - plane)).exp()
+            q += g * s[j]
+            c += g
+        }
+        by.push((plane - q / c) * (1.0 - st(0.5, 4.0, s[i] - plane)))
+    }
+    for i in 0..pick.len() { for c in 0..3u64 { p[pick[i] * 3 + c] += by[i] * d[c] } }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+priv fn cm(v: f64) -> str { "${fitcli.round_dec(v, 2.0)}" }
+
+/// dressfix <work> <who_nn> <from> [collar lower by, cm]: reads <from>/<who_nn>_top.npz, _c.png, _n.png and writes them, mended, into ward/
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 3 || !fitcli.valid_outfit(args[1]) {
+                std.sys.Stdio.eprintln("usage: dressfix <work> <who_nn> <from>")
+                return 2
+            }
+            let work = args[0].clone()
+            let tag = args[1].clone()
+            let from = args[2].clone()
+            let who = tag[0..(tag.len() - 3)]
+            let z = fitcli.sash.read_npz("$from/${tag}_top.npz")?
+            let p0 = fitcli.sash.f64s(z[fitcli.sash.find(z, "p.npy")?].data)
+            let v0 = fitcli.sash.f64s(z[fitcli.sash.find(z, "v.npy")?].data)
+            let t = fitcli.sash.i64s(z[fitcli.sash.find(z, "t.npy")?].data)
+            let uv = fitcli.sash.f64s(z[fitcli.sash.find(z, "uv.npy")?].data)
+            let wi = fitcli.sash.i64s(z[fitcli.sash.find(z, "wi.npy")?].data)
+            let ww = fitcli.sash.f64s(z[fitcli.sash.find(z, "ww.npy")?].data)
+            let bones = fitcli.sash.names(z[fitcli.sash.find(z, "bones.npy")?].data, 341)?
+            let n = p0.len() / 3
+            let p = p0.clone()
+            let arm: Vec<f64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let a: f64 = 0.0
+                for k in 0..8u64 {
+                    let b = bones[wi[i * 8 + k]]
+                    if b.starts_with("upperarm") || b.starts_with("lowerarm") || b.starts_with("hand") || b.starts_with("wrist") { a += ww[i * 8 + k] }
+                }
+                arm.push(a)
+            }
+            let ti: Vec<i32> = Vec.with_capacity(t.len())
+            for i in 0..t.len() { ti.push(t[i].to_i32()) }
+            let g = fitcli.court.neighbours(n, ti)
+
+            // ---- sleeves: outer and inner edge by height, as drawn but without its creases, the upper part slimmer
+            // creases in the sleeve go first; the cuff's edge is laid straight across the forearm
+            let ends: [Vec<u64>; 2] = [[], []]
+            let down: [[f64; 3]; 2] = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
+            let plane: [f64; 2] = [0.0, 0.0]
+            for q in 0..2u64 {
+                let sg = if q == 0 { -1.0 } else { 1.0 }
+                // down the forearm: 5.3 out and 2.6 forward over 12.5 cm, as she stands
+                let l = (5.3f64 * 5.3 + 2.6 * 2.6 + 12.5 * 12.5).sqrt()
+                down[q] = [-5.3 * sg / l, -2.6 / l, 12.5 / l]
+                let s: Vec<f64> = []
+                for i in 0..n {
+                    if arm[i] < 0.5 || p[i * 3] * sg < 0.0 || p[i * 3 + 2] > 92.0 { continue }
+                    ends[q].push(i)
+                    s.push(p[i * 3] * down[q][0] + p[i * 3 + 1] * down[q][1] + p[i * 3 + 2] * down[q][2])
+                }
+                plane[q] = fitcli.percentile_linear(mut s, 0.02)
+            }
+            let calmed: Vec<f64> = []
+            for i in 0..n { calmed.push(st(0.4, 0.8, arm[i]) * (1.0 - st(111.0, 118.0, p[i * 3 + 2])) * (1.0 - 0.6 * (1.0 - st(88.0, 92.0, p[i * 3 + 2])))) }
+            for _ in 0..70u64 { fitcli.court.relax(mut p, g, calmed, 0.5) }
+            for q in 0..2u64 { for _ in 0..3u64 { level(mut p, ends[q], down[q], plane[q]) } }
+            let hz: Vec<f64> = []
+            let ho: Vec<f64> = []
+            let hi: Vec<f64> = []
+            let hy: Vec<f64> = []
+            for q in 0..56u64 {
+                let h = 80.0 + q.to_f64()
+                let x: Vec<f64> = []
+                let y: Vec<f64> = []
+                for i in 0..n { if arm[i] > 0.5 && (p[i * 3 + 2] - h).abs() < 0.8 { x.push(p[i * 3].abs()); y.push(p[i * 3 + 1]) } }
+                if x.len() < 12 { continue }
+                let x2 = x.clone()
+                let y2 = y.clone()
+                hz.push(h)
+                ho.push(fitcli.percentile_linear(mut x, 0.997))
+                hi.push(fitcli.percentile_linear(mut x2, 0.003))
+                hy.push(0.5 * (fitcli.percentile_linear(mut y, 0.01) + fitcli.percentile_linear(mut y2, 0.99)))
+            }
+            let sz = [92.0f64, 94.8, 98.7, 102.7, 106.6, 110.6, 114.5, 118.5, 122.4, 126.4, 130.4]
+            let so = [29.2f64, 28.35, 27.5, 26.5, 25.3, 24.05, 22.85, 21.85, 21.1, 20.45, 19.8]
+            let si = [23.1f64, 21.6, 19.5, 17.7, 16.2, 14.93, 13.8, 12.65, 12.0, 11.0, 10.0]
+            let sl = [0.0f64, 0.0, 0.05, 0.12, 0.22, 0.34, 0.42, 0.42, 0.4, 0.3, 0.1]
+            let dx: Vec<f64> = []
+            let dy: Vec<f64> = []
+            for i in 0..n {
+                let h = p[i * 3 + 2]
+                let w = st(0.3, 0.7, arm[i]) * st(90.0, 94.5, h) * (1.0 - st(127.0, 134.0, h))
+                if w <= 0.0 { dx.push(0.0); dy.push(0.0); continue }
+                let (o, e, y) = (curve(hz, ho, h), curve(hz, hi, h), curve(hz, hy, h))
+                let s = curve(sz, sl, h)
+                let (o1, e1) = (curve(sz, so, h) - s, curve(sz, si, h) + s)
+                // above the armpit there is no inner edge
+                let e1 = e1 + (e - e1) * st(116.0, 120.0, h)
+                let ax = p[i * 3].abs()
+                let u = fitcli.clamp_f64((ax - e) / (o - e).max(0.1), 0.0, 1.0)
+                dx.push((e1 - e + (o1 - o - e1 + e) * u) * w)
+                dy.push((p[i * 3 + 1] - y) * -0.13 * s / 0.42 * w)
+            }
+            calm(mut dx, g.at, g.to, 40)
+            calm(mut dy, g.at, g.to, 40)
+            let most: f64 = 0.0
+            for i in 0..n {
+                p[i * 3] += dx[i] * (if p[i * 3] < 0.0 { -1.0 } else { 1.0 })
+                p[i * 3 + 1] += dy[i]
+                most = most.max(dx[i].abs())
+            }
+            say("sleeves moved by at most ${cm(most)}")?
+
+            // ---- cuffs: kept clear of her wrist
+            let skin = fitcli.read_vec3_f32("$work/ward/posed_${who}_body_v.bin")?
+            let sk = fitcli.read_tri_i32("$work/ward/posed_${who}_body_t.bin")?
+            let sn: Vec<f64> = Vec.filled(skin.len(), 0.0)
+            for f in 0..(sk.len() / 3) {
+                let (a, b, c) = (sk[f * 3].to_u64() * 3, sk[f * 3 + 1].to_u64() * 3, sk[f * 3 + 2].to_u64() * 3)
+                if skin[a].abs() < 20.0 { continue }
+                let (ux, uy, uz) = (skin[b] - skin[a], skin[b + 1] - skin[a + 1], skin[b + 2] - skin[a + 2])
+                let (vx, vy, vz) = (skin[c] - skin[a], skin[c + 1] - skin[a + 1], skin[c + 2] - skin[a + 2])
+                for k in [a, b, c] { sn[k] += uy * vz - uz * vy; sn[k + 1] += uz * vx - ux * vz; sn[k + 2] += ux * vy - uy * vx }
+            }
+            let wrist: Vec<u64> = []
+            for i in 0..(skin.len() / 3) { if skin[i * 3].abs() > 20.0 && skin[i * 3 + 2] > 80.0 && skin[i * 3 + 2] < 96.0 { wrist.push(i) } }
+            let cuff: Vec<u64> = []
+            for i in 0..n { if arm[i] > 0.5 && p[i * 3 + 2] < 96.0 { cuff.push(i) } }
+            // the forearm's own line, and which way the skin's normals look
+            let axis: [Vec<f64>; 3] = [[], [], []]
+            let way: f64 = 0.0
+            for q in 0..15u64 {
+                let h = 81.0 + q.to_f64()
+                let (sx, sy, c) = (0.0f64, 0.0f64, 0.0f64)
+                for i in wrist { if (skin[i * 3 + 2] - h).abs() < 1.0 { sx += skin[i * 3].abs(); sy += skin[i * 3 + 1]; c += 1.0 } }
+                axis[0].push(h)
+                axis[1].push(sx / c.max(1.0))
+                axis[2].push(sy / c.max(1.0))
+            }
+            for i in wrist {
+                let h = skin[i * 3 + 2]
+                let sg: f64 = if skin[i * 3] < 0.0 { -1.0 } else { 1.0 }
+                way += sn[i * 3] * (skin[i * 3] - sg * curve(axis[0], axis[1], h)) + sn[i * 3 + 1] * (skin[i * 3 + 1] - curve(axis[0], axis[2], h))
+            }
+            let way: f64 = if way < 0.0 { -1.0 } else { 1.0 }
+            for round in 0..6u64 {
+                let push: Vec<f64> = Vec.filled(n, 0.0)
+                let least: f64 = 99.0
+                for i in cuff {
+                    let best: f64 = 1000.0
+                    let at: u64 = 0
+                    for j in wrist {
+                        let (x, y, h) = (p[i * 3] - skin[j * 3], p[i * 3 + 1] - skin[j * 3 + 1], p[i * 3 + 2] - skin[j * 3 + 2])
+                        let d = x * x + y * y + h * h
+                        if d < best { best = d; at = j }
+                    }
+                    if best > 9.0 { continue }
+                    let l = (sn[at * 3] * sn[at * 3] + sn[at * 3 + 1] * sn[at * 3 + 1] + sn[at * 3 + 2] * sn[at * 3 + 2]).sqrt().max(0.000000001) * way
+                    let d = ((p[i * 3] - skin[at * 3]) * sn[at * 3] + (p[i * 3 + 1] - skin[at * 3 + 1]) * sn[at * 3 + 1] + (p[i * 3 + 2] - skin[at * 3 + 2]) * sn[at * 3 + 2]) / l
+                    if p[i * 3 + 2] < 88.5 { least = least.min(d) }
+                    push[i] = (0.24 - d).max(0.0)
+                }
+                say("cuffs, round $round: nearest to the skin ${cm(least)}")?
+                if round == 5 { break }
+                // both faces of the cloth and all about them go together
+                let wide: Vec<f64> = Vec.filled(n, 0.0)
+                for i in cuff {
+                    for j in cuff {
+                        if push[j] <= wide[i] || p[i * 3] * p[j * 3] < 0.0 { continue }
+                        let (x, y, h) = (p[i * 3] - p[j * 3], p[i * 3 + 1] - p[j * 3 + 1], p[i * 3 + 2] - p[j * 3 + 2])
+                        wide[i] = wide[i].max(push[j] * (-(x * x + y * y) / 6.0 - h * h / 30.0).exp())
+                    }
+                }
+                for i in cuff { wide[i] *= 1.0 - st(88.5, 95.5, p[i * 3 + 2]) }
+                calm(mut wide, g.at, g.to, 12)
+                for i in cuff {
+                    let sg: f64 = if p[i * 3] < 0.0 { -1.0 } else { 1.0 }
+                    let (x, y) = (p[i * 3] - sg * curve(axis[0], axis[1], p[i * 3 + 2]), p[i * 3 + 1] - curve(axis[0], axis[2], p[i * 3 + 2]))
+                    let l = (x * x + y * y).sqrt().max(0.01)
+                    p[i * 3] += x / l * wide[i]
+                    p[i * 3 + 1] += y / l * wide[i]
+                }
+            }
+
+            // ---- skirt: its distance from the middle by direction and height, evened round her
+            let far: Vec<f64> = Vec.filled(NA * NH, 0.0)
+            for f in 0..(t.len() / 3) {
+                let c: [u64; 3] = [t[f * 3], t[f * 3 + 1], t[f * 3 + 2]]
+                if arm[c[0]] > 0.1 || arm[c[1]] > 0.1 || arm[c[2]] > 0.1 || p0[c[0] * 3 + 2] > 106.0 { continue }
+                for a in 0..7u64 {
+                    for b in 0..(7 - a) {
+                        let (u, v) = (a.to_f64() / 6.0, b.to_f64() / 6.0)
+                        let q: [f64; 3] = [0.0, 0.0, 0.0]
+                        for k in 0..3u64 { q[k] = p0[c[0] * 3 + k] * (1.0 - u - v) + p0[c[1] * 3 + k] * u + p0[c[2] * 3 + k] * v }
+                        let i = ((q[0].atan2(q[1] - YC) + PI) / (2.0 * PI) * NA.to_f64()).to_u64() % NA
+                        let j = ((q[2] - H0) / DH).max(0.0).to_u64()
+                        if j >= NH { continue }
+                        far[j * NA + i] = far[j * NA + i].max((q[0] * q[0] + (q[1] - YC) * (q[1] - YC)).sqrt())
+                    }
+                }
+            }
+            let has: Vec<f64> = Vec.with_capacity(far.len())
+            for i in 0..far.len() { has.push(if far[i] > 0.0 { 1.0 } else { 0.0 }) }
+            let fine = evened(far, has, 1.0, 1.5)
+            let broad = evened(far, has, 6.0, 5.0)
+            let mean = evened(far, has, 17.0, 5.0)
+            let before: Vec<[f64; 4]> = []
+            for q in 0..20u64 { before.push(widest(p, arm, 66.0 + 2.0 * q.to_f64())) }
+            for i in 0..n {
+                if arm[i] > 0.1 || p[i * 3 + 2] > 104.0 { continue }
+                let (x, y, h) = (p[i * 3], p[i * 3 + 1] - YC, p[i * 3 + 2])
+                let a = x.atan2(y)
+                let (f, b) = (look(fine, a, h), look(broad, a, h))
+                if f < 1.0 || b < 1.0 { continue }
+                let k = 1.0 + (b / f - 1.0) * (1.0 - st(100.0, 104.0, h))
+                p[i * 3] = x * k
+                p[i * 3 + 1] = YC + y * k
+            }
+            // the same width and depth as before
+            let sc: [Vec<f64>; 5] = [[], [], [], [], []]
+            for q in 0..20u64 {
+                let h = 66.0 + 2.0 * q.to_f64()
+                let a = widest(p, arm, h)
+                sc[0].push(h)
+                for k in 0..4u64 {
+                    let c = if k < 2 { 0.0 } else { YC }
+                    sc[k + 1].push(if h > 103.0 { 1.0 } else { (before[q][k] - c) / (a[k] - c) })
+                }
+            }
+            for i in 0..n {
+                if arm[i] > 0.1 || p[i * 3 + 2] > 104.0 { continue }
+                let h = p[i * 3 + 2]
+                p[i * 3] *= curve(sc[0], if p[i * 3] < 0.0 { sc[1] } else { sc[2] }, h)
+                p[i * 3 + 1] = YC + (p[i * 3 + 1] - YC) * curve(sc[0], if p[i * 3 + 1] < YC { sc[3] } else { sc[4] }, h)
+            }
+            for q in [0u64, 7, 14, 18] {
+                let h = 66.0 + 2.0 * q.to_f64()
+                let a = widest(p, arm, h)
+                say("skirt at ${cm(h)}: width ${cm(before[q][1] - before[q][0])} -> ${cm(a[1] - a[0])}, depth ${cm(before[q][3] - before[q][2])} -> ${cm(a[3] - a[2])}")?
+            }
+            for i in 0..n {
+                let h = p[i * 3 + 2]
+                if arm[i] > 0.1 || h > 86.0 { continue }
+                let a = p[i * 3].atan2(p[i * 3 + 1] - YC).cos()
+                p[i * 3 + 2] -= (if a > 0.0 { 1.4 } else { 1.1 }) * a * a * (1.0 - st(64.0, 86.0, h))
+            }
+
+            // a standing collar that sits lower on her neck, with the neckline
+            let low: f64 = if args.len() > 3 { std.num.parse_f64(args[3]) catch { _ => 0.0 } } else { 0.0 }
+            for i in 0..n {
+                let (h, r) = (p[i * 3 + 2], p[i * 3].abs())
+                if arm[i] < 0.1 { p[i * 3 + 2] -= low * st(139.6, 143.0, h) * (1.0 - st(6.0, 9.0, r)) }
+            }
+
+            // ---- back to the rest pose: only what was moved is carried over
+            let si32: Vec<i32> = Vec.with_capacity(wi.len())
+            for i in 0..wi.len() { si32.push(wi[i].to_i32()) }
+            let s = fitcli.court.Skin { wi: si32, ww: ww.clone() }
+            let m = fitcli.court.moves(v0, p0, s, 341)?
+            let a = fitcli.court.unposed(p0, s, m)
+            let b = fitcli.court.unposed(p, s, m)
+            let v: Vec<f64> = Vec.with_capacity(v0.len())
+            let miss: Vec<f64> = []
+            for i in 0..v0.len() { v.push(v0[i] + b[i] - a[i]); miss.push((a[i] - v0[i]).abs()) }
+            let miss2 = miss.clone()
+            say("rest pose found again to 99% ${cm(fitcli.percentile_linear(mut miss, 0.99))}, worst ${cm(fitcli.percentile_linear(mut miss2, 1.0))}")?
+            // skin that shows again above it is no longer hidden
+            let keep: Vec<f64> = []
+            for i in 0..z.len() {
+                if z[i].name != "hide.npy" || low <= 0.0 { continue }
+                let hid = fitcli.sash.f64s(z[i].data)
+                for q in 0..hid.len() / 3 { if hid[q * 3 + 2] < 144.3 - low - 0.1 { for c in 0..3u64 { keep.push(hid[q * 3 + c]) } } }
+            }
+            let out: Vec<fitcli.sash.Member> = []
+            for i in 0..z.len() {
+                let data = if z[i].name == "p.npy" { fitcli.sash.npy_f64("($n, 3)", p) } else if z[i].name == "v.npy" { fitcli.sash.npy_f64("($n, 3)", v) } else if z[i].name == "hide.npy" && low > 0.0 { fitcli.sash.npy_f64("(${keep.len() / 3}, 3)", keep) } else { z[i].data.clone() }
+                out.push(fitcli.sash.Member { name: z[i].name.clone(), data: move data })
+            }
+            fitcli.sash.write_npz("$work/ward/${tag}_top.npz", out)?
+
+            // ---- the pictures on it: where each texel of the skirt lies
+            let col = fitcli.read_png("$from/${tag}_top_c.png")?
+            let nrm = fitcli.read_png("$from/${tag}_top_n.png")?
+            if col.w != nrm.w || col.h != nrm.h { fail fitcli.CliError { msg: "colour and normal picture differ in size" } }
+            let (w, h) = (col.w, col.h)
+            let ta: Vec<f64> = Vec.filled(w * h, 0.0)
+            let tz: Vec<f64> = Vec.filled(w * h, -1.0)
+            for slack in [0.0f64, 2.5] {
+                for f in 0..(t.len() / 3) {
+                    let c: [u64; 3] = [t[f * 3], t[f * 3 + 1], t[f * 3 + 2]]
+                    if arm[c[0]] > 0.1 || arm[c[1]] > 0.1 || arm[c[2]] > 0.1 || p0[c[0] * 3 + 2] > 106.0 { continue }
+                    let x: [f64; 3] = [0.0, 0.0, 0.0]
+                    let y: [f64; 3] = [0.0, 0.0, 0.0]
+                    for k in 0..3u64 { x[k] = uv[f * 6 + k * 2] * w.to_f64() - 0.5; y[k] = (1.0 - uv[f * 6 + k * 2 + 1]) * h.to_f64() - 0.5 }
+                    let den = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])
+                    if den.abs() < 0.000001 { continue }
+                    let x0 = fitcli.clamp_f64((x[0].min(x[1]).min(x[2]) - slack).ceil(), 0.0, w.to_f64()).to_u64()
+                    let x1 = fitcli.clamp_f64((x[0].max(x[1]).max(x[2]) + slack).floor() + 1.0, 0.0, w.to_f64()).to_u64()
+                    let y0 = fitcli.clamp_f64((y[0].min(y[1]).min(y[2]) - slack).ceil(), 0.0, h.to_f64()).to_u64()
+                    let y1 = fitcli.clamp_f64((y[0].max(y[1]).max(y[2]) + slack).floor() + 1.0, 0.0, h.to_f64()).to_u64()
+                    for r in y0..y1 {
+                        for q in x0..x1 {
+                            let at = r * w + q
+                            if tz[at] >= 0.0 { continue }
+                            let b = ((q.to_f64() - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (r.to_f64() - y[0])) / den
+                            let d = ((x[1] - x[0]) * (r.to_f64() - y[0]) - (q.to_f64() - x[0]) * (y[1] - y[0])) / den
+                            if slack == 0.0 && (b < -0.0001 || d < -0.0001 || b + d > 1.0001) { continue }
+                            let (b, d) = (fitcli.clamp_f64(b, 0.0, 1.0), fitcli.clamp_f64(d, 0.0, 1.0))
+                            let e = (1.0 - b - d).max(0.0)
+                            let k = b + d + e
+                            let g3: [f64; 3] = [0.0, 0.0, 0.0]
+                            for j in 0..3u64 { g3[j] = (p0[c[0] * 3 + j] * e + p0[c[1] * 3 + j] * b + p0[c[2] * 3 + j] * d) / k }
+                            ta[at] = g3[0].atan2(g3[1] - YC)
+                            tz[at] = g3[2]
+                        }
+                    }
+                }
+            }
+            // the streaks: what changes quickly round her but not with height
+            let cell: Vec<i64> = Vec.with_capacity(w * h)
+            let cn: Vec<f64> = Vec.filled(NA * NH, 0.0)
+            for i in 0..(w * h) {
+                let j = ((tz[i] - H0) / DH).floor()
+                if tz[i] < 0.0 || j < 0.0 || j >= NH.to_f64() { cell.push(-1); continue }
+                let k = j.to_u64() * NA + ((ta[i] + PI) / (2.0 * PI) * NA.to_f64()).to_u64() % NA
+                cell.push(k.to_i64())
+                cn[k] += 1.0
+            }
+            // the folds that are left in the cloth itself: a soft line down each valley, from the hem to the gathers
+            let dug: Vec<f64> = []
+            for i in 0..broad.len() { dug.push(mean[i] - broad[i]) }
+            let dip: Vec<f64> = Vec.filled(NA * NH, 0.0)
+            let folds: u64 = 0
+            for i in 0..NA {
+                let top = true
+                for e in 1..13u64 { if deep(dug, i, 40) < deep(dug, i + e, 40) || deep(dug, i, 40) <= deep(dug, i + NA - e, 40) { top = false } }
+                if !top || deep(dug, i, 40) < 0.05 { continue }
+                folds += 1
+                let path: Vec<f64> = Vec.filled(NH, i.to_f64())
+                for half in 0..2u64 {
+                    let c = i + NA
+                    for q in 1..NH {
+                        if (half == 0 && 40 + q >= NH) || (half == 1 && q > 40) { break }
+                        let j = if half == 0 { 40 + q } else { 40 - q }
+                        if deep(dug, c, j) > 0.07 {
+                            if deep(dug, c + 1, j) > deep(dug, c, j) { c += 1 } else if deep(dug, c - 1, j) > deep(dug, c, j) { c -= 1 }
+                        }
+                        path[j] = c.to_f64() - NA.to_f64()
+                    }
+                }
+                let path = smoothed(path, 9.0)
+                for j in 0..NH {
+                    let h = H0 + j.to_f64() * DH
+                    for q in 0..NA {
+                        let e = (q.to_f64() - path[j]).abs()
+                        let e = if e > NA.to_f64() / 2.0 { (NA.to_f64() - e).abs() } else { e }
+                        let w = e / NA.to_f64() * 2.0 * PI * broad[j * NA + q]
+                        dip[j * NA + q] += (0.20 * (-(w / 0.22) * (w / 0.22)).exp() + 0.15 * (-(w / 1.1) * (w / 1.1)).exp()) * (1.0 - st(92.0, 103.0, h))
+                    }
+                }
+            }
+            say("$folds folds round the skirt")?
+            let colour: Vec<f64> = Vec.with_capacity(w * h * 3)
+            for i in 0..(w * h) { for c in 0..3u64 { colour.push(col.data[i * col.ch + c].to_f64()) } }
+            let normal: Vec<f64> = Vec.with_capacity(w * h * 2)
+            for i in 0..(w * h) { for c in 0..2u64 { normal.push(nrm.data[i * nrm.ch + c].to_f64()) } }
+            for c in 0..5u64 {
+                let sum: Vec<f64> = Vec.filled(NA * NH, 0.0)
+                for i in 0..(w * h) {
+                    if cell[i] < 0 { continue }
+                    sum[cell[i].to_u64()] += if c < 3 { colour[i * 3 + c].max(1.0).ln() } else { normal[i * 2 + c - 3] - 128.0 }
+                }
+                let line = evened(sum, cn, 0.7, 3.0)
+                let wide = evened(sum, cn, 26.0, 5.0)
+                let (s0, s1) = (0.0f64, 0.0f64)
+                for i in 0..(w * h) {
+                    if cell[i] < 0 { continue }
+                    let k = (0.88 - 0.38 * st(97.0, 102.0, tz[i])) * (1.0 - st(104.0, 105.5, tz[i]))
+                    let s = look(line, ta[i], tz[i]) - look(wide, ta[i], tz[i])
+                    s0 += s * s
+                    s1 += s * s * (1.0 - k) * (1.0 - k)
+                    if c < 3 {
+                        let ink = look(dip, ta[i], tz[i])
+                        colour[i * 3 + c] *= (-k * s - ink + 0.04).exp()
+                    } else { normal[i * 2 + c - 3] -= k * s }
+                }
+                say("picture ${if c < 3 { "colour" } else { "normal" }} $c: streaks ${fitcli.round_dec((s0 / (s1 + 0.0000001)).sqrt(), 2.0)} times weaker")?
+            }
+            let cd: Vec<u8> = Vec.with_capacity(w * h * 3)
+            let nd: Vec<u8> = Vec.with_capacity(w * h * 3)
+            for i in 0..(w * h) {
+                for c in 0..3u64 { cd.push(fitcli.clamp_f64(colour[i * 3 + c] + (if cell[i] < 0 { 0.0 } else { 0.5 }), 0.0, 255.0).to_u8()) }
+                for c in 0..2u64 { nd.push(fitcli.clamp_f64(normal[i * 2 + c] + (if cell[i] < 0 { 0.0 } else { 0.5 }), 0.0, 255.0).to_u8()) }
+                nd.push(nrm.data[i * nrm.ch + 2])
+            }
+            fitcli.write_png("$work/ward/${tag}_top_c.png", fitcli.Image { w, h, ch: 3, data: move cd })?
+            fitcli.write_png("$work/ward/${tag}_top_n.png", fitcli.Image { w, h, ch: 3, data: move nd })?
+            0
+        } catch {
+            fitcli.CliError { msg } => { std.sys.Stdio.eprintln("dressfix error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("dressfix io error at $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("dressfix utf8 error at $at"); 1 }
+        }
+    }
+}

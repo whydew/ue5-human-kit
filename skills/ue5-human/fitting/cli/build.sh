@@ -28,4 +28,6 @@ blood check && blood lint && \
     blood build fitcli.seen.main -o "$out/seen$ext" && \
     blood build fitcli.likeface.main -o "$out/likeface$ext" && \
     blood build fitcli.hairseen.main -o "$out/hairseen$ext" && \
+    blood build fitcli.dressfix.main -o "$out/dressfix$ext" && \
+    blood build fitcli.feethide.main -o "$out/feethide$ext" && \
     blood build fitcli.fit.main -o "$out/../fit$ext"
