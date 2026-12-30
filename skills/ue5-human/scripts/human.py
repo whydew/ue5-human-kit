@@ -51,6 +51,9 @@ WALK = "Characters/Mannequins/Anims/Unarmed/Walk/MF_Unarmed_Walk_Fwd.uasset"    
 FACEKIT = "https://codeload.github.com/USC-ICT/ICT-FaceKit/zip/da5f95a607f5e6b37755b38d3385d7f2853732e5"    # one state of it: its points are counted on
 HEAD = "head_2.npz"    # as ict.py calls what it packs
 AGENT = {"User-Agent": "ue5-human-kit"}
+FINDER = "mediapipe==1.5.0"    # reads faces off pictures, in a Python of its own; it brings numpy and opencv
+FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+ALIKE = 1.6    # hundredths of the face's height that their points may lie from the picture's: two pictures of one person lie about that far apart
 WORKSHOP = os.path.join(HUMANS, "workshop")
 CREATOR = "Engine/Plugins/MetaHuman/MetaHumanCharacter"
 GROOMS = dict(Hair="Hair", Beard="Beards", Mustache="Mustaches", Eyebrows="Eyebrows", Eyelashes="Eyelashes")
@@ -698,6 +701,44 @@ def need_face(have):
             os.remove(raw + ".zip")
 
 
+def need_finder(have):
+    """What reads the pictures somebody is to look like, fetched on first use: (its Python, its model)."""
+    home = os.path.join(have["assets"], "pictures")
+    python = os.path.join(home, "env", *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
+    model, ready = os.path.join(home, "face_landmarker.task"), os.path.join(home, "env", "ready.txt")
+    if not os.path.exists(ready) or open(ready, encoding="utf-8").read() != FINDER:
+        print("fetching what finds faces in pictures: MediaPipe (about 300 MB, once per computer)")
+        shutil.rmtree(os.path.join(home, "env"), ignore_errors=True)
+        log = os.path.join(HUMANS, "logs", "finder.log")
+        run([sys.executable, "-m", "venv", os.path.join(home, "env")], log)
+        try:
+            run([python, "-m", "pip", "install", "--disable-pip-version-check", FINDER], log)
+        except SystemExit:
+            stop(f"MediaPipe does not go into this Python ({sys.version.split()[0]}). Install Python 3.12 and run human.py with it. What it said: {log}")
+        with open(ready, "w", encoding="utf-8") as f:
+            f.write(FINDER)
+    if not os.path.exists(model):
+        download(model, FACE_MODEL)
+    return python, model
+
+
+def looked_at(have, who, do, *args):
+    """One run of pictures.py, and what it says."""
+    python, model = need_finder(have)
+    words = run([python, "-X", "utf8", os.path.join(HERE, "pictures.py"), do, model, *args], os.path.join(HUMANS, "logs", f"{who}_pictures.log"))
+    print(*("  " + l for l in re.findall(r"^PICTURE (.*)", words, re.M)), sep="\n")
+
+
+def alike(have, who, picture, render, sheet, *likeness):
+    """How like the picture they came out, as a finding: the same finder looks at both."""
+    out = os.path.join(HUMANS, who, who + "_alike.json")
+    looked_at(have, who, "compare", out, picture, render, sheet, *likeness)
+    got = load(out)
+    if not got["found"]:
+        return dict(what="likeness", ok=False, says="no face could be found to compare with the picture")
+    return dict(what="likeness", ok=got["middle"] <= ALIKE, says=f"the face's points lie {got['middle']:.1f} hundredths of its height from the picture's, at most {ALIKE} wanted; look at {os.path.basename(sheet)}")
+
+
 def open_credits(have, spec):
     """The makers of an open person: head, skin, body and clothes. Names what it cannot tell."""
     lines, lacking = pieces(have, spec["packs"])
@@ -786,6 +827,12 @@ def workshop(have, kind="metahuman"):
         yield project
 
 
+def made_here(worn):
+    """The scripts behind the clothes that are nobody's model. Whoever wears none is not made anew when these change."""
+    laced = any(worn.get(k) for k in ("lace", "bows", "headdress"))
+    return ["skirts.py"] * (laced or str(worn.get("trousers")).startswith("made/")) + ["trims.py"] * laced
+
+
 def stamps_meta(have, who, spec):
     """What each stage depends on. Rigging and textures take Epic's cloud a minute or two, so the body's stamp knows nothing of hair and clothes."""
     there = lambda folder, *names: [p for p in (os.path.join(folder, n) for n in names) if os.path.exists(p)]
@@ -794,7 +841,7 @@ def stamps_meta(have, who, spec):
         first = f.read().split(b"# --- dress ---")[0]    # its part for this stage
     person, looks = spec["person"], there(UNREAL, "meta_looks.py")
     body = stamp(said([version(have), *(person[k] for k in ("preset", "face", "skin", "eyes", "body"))]), first, *looks)
-    outfit = stamp(body.encode(), said(spec["body_is"]), *there(ENGINE, "body.py", "wear.py", "metahuman.py", "poses.py", "cloth.py", "paint.py", "mesh.py", "raster.py", "bake.py", "bake.dll"))
+    outfit = stamp(body.encode(), said(spec["body_is"]), *there(ENGINE, *made_here(spec["body_is"]), "body.py", "wear.py", "metahuman.py", "poses.py", "cloth.py", "paint.py", "mesh.py", "raster.py", "bake.py", "bake.dll"))
     accessories = stamp(outfit.encode(), said(person["accessories"]), *there(ENGINE, "accessories.py", "metahuman.py", "wear.py", "mesh.py"))
     dress = stamp(outfit.encode(), accessories.encode(), said([person["hair"], have.get("quality", "high")]), *there(UNREAL, "meta_build.py", "import_person.py", "meta_accessories.py"), *looks)
     return dict(body=body, outfit=outfit, accessories=accessories, dress=dress, checked=stamp(dress.encode(), person_file(who)))    # the file too: an edit after the check is not imported unseen
@@ -945,12 +992,16 @@ def stamps_open(have, who, spec):
     """What each stage depends on."""
     code = lambda folder, *names: [p for p in (os.path.join(folder, n) for n in names) if os.path.exists(p)]
     said = lambda *what: json.dumps(what, sort_keys=True).encode()
-    body = stamp(said(spec["body_is"]), *code(ENGINE, "body.py", "wear.py", "poses.py", "cloth.py", "paint.py", "mesh.py", "raster.py", "bake.py", "bake.dll"))
+    shown = lambda *names: [spec["pictures"][k] for k in names if k in spec.get("pictures", {})]
+    figure, faces = shown("body", "body_side"), shown("front", "three", "side")
+    read = stamp(said(sorted(spec.get("pictures", {}))), *figure, *faces, os.path.join(HERE, "pictures.py")) if figure or faces else "none"
+    head_wear = spec["open"]["hair"] if spec["body_is"].get("bows") or spec["body_is"].get("headdress") else None    # that lies on the hair
+    body = stamp(said(spec["body_is"], *[head_wear] * bool(head_wear)), *figure, *code(HERE, *["pictures.py"] * bool(figure)), *code(ENGINE, *["figure.py"] * bool(figure), *made_here(spec["body_is"]), "body.py", "wear.py", "poses.py", "cloth.py", "paint.py", "mesh.py", "raster.py", "bake.py", "bake.dll"))
     marks = rules(person_file(who))
-    head = stamp(body.encode(), said(spec.get("source"), *(spec["open"][k] for k in ("face", "eyes", "complexion")), in_one(have)), marks, *code(ENGINE, "face.py", "ict.py", "sources.py"))
+    head = stamp(body.encode(), said(spec.get("source"), *(spec["open"][k] for k in ("face", "eyes", "complexion")), in_one(have)), marks, *faces, *code(HERE, *["pictures.py"] * bool(faces)), *code(ENGINE, "face.py", "ict.py", "sources.py", *["likeness.py", "places.npz"] * bool(faces)))
     hair = stamp(head.encode(), said(spec["open"]["hair"]), *code(ENGINE, "hair.py", "hair_grow.py", "hair_cards.py"))
     dress = stamp(hair.encode(), said(version(have), have.get("quality", "high")), *code(UNREAL, "open_build.py", "import_person.py"))
-    return dict(body=body, head=head, hair=hair, dress=dress, checked=stamp(dress.encode(), person_file(who), *code(ENGINE, "measure.py")))
+    return dict(pictures=read, body=body, head=head, hair=hair, dress=dress, checked=stamp(dress.encode(), person_file(who), *code(ENGINE, "measure.py")))
 
 
 def judged_open(who, spec, quality, came, fit=None, one=False):
@@ -985,7 +1036,9 @@ def check_open(o, have, path, spec):
 
     def made(script, stage):
         return lambda: blender(have, script, log(stage), have["assets"], out, path, env={"HUMAN_WHOLE": "1"} if in_one(have) else None)
-    staged((("body", made("body.py", "body"), [name("_body.blend")]), ("head", made("face.py", "head"), [name(".fbx"), name("_face.npz")]), ("hair", made("hair.py", "hair"), [name("_hair.json")])), was, now, done, log)
+    pictures = spec.get("pictures", {})
+    look = lambda: looked_at(have, o.who, "read", name("_pictures.json"), *(f"{k}={v}" for k, v in pictures.items()))
+    staged((("pictures", look, [name("_pictures.json")]) if pictures else ("pictures", lambda: None, []), ("body", made("body.py", "body"), [name("_body.blend")]), ("head", made("face.py", "head"), [name(".fbx"), name("_face.npz")]), ("hair", made("hair.py", "hair"), [name("_hair.json")])), was, now, done, log)
     with workshop(have, "open") as project:
         content = os.path.join(WORKSHOP, "Content")
         home = os.path.join(content, "Humans", o.who)
@@ -1002,6 +1055,8 @@ def check_open(o, have, path, spec):
     print("measuring")
     twice(lambda: blender(have, "measure.py", log("measure"), out, path, str(MOST["high"])), log("measure"))
     found = [*(f for f in load(os.path.join(out, "measured.json")) if f["what"] != "triangles"), *judged_open(o.who, spec, quality, load(name("_unreal.json")), load(name("_fit.json")) if os.path.exists(name("_fit.json")) else None, in_one(have)), credited(lacking)]
+    if "front" in pictures:
+        found.append(alike(have, o.who, pictures["front"], name("_beside.png"), name("_beside.jpg")))
     save(os.path.join(out, "measured.json"), found)
     save(done, dict(was, checked=now["checked"]))
     verdict(found)
@@ -1138,7 +1193,11 @@ def bring_made(o, have, out, kind):
         if os.path.exists(os.path.join(HERE, "video.py")) and os.path.exists(os.path.join(out, "film.json")):
             print("joining the frames")
             run([sys.executable, "-X", "utf8", os.path.join(HERE, "video.py"), "--blender", have["blender"], "--film", out], os.path.join(HUMANS, "logs", o.who + "_film.log"))
-        print(*sorted(f for kind in ("unreal_*.png", "*.mp4", "*.gif") for f in glob.glob(os.path.join(out, kind))), sep="\n")
+        like, front = os.path.join(out, o.who + "_likeness.json"), load(os.path.join(out, o.who + "_said.json")).get("pictures", {}).get("front")
+        if front and os.path.exists(like):
+            found = alike(have, o.who, front, os.path.join(out, "unreal_like.png"), os.path.join(out, "unreal_beside.jpg"), like)
+            print("PASS" if found["ok"] else "FAIL", "likeness in Unreal:", found["says"])
+        print(*sorted(f for kind in ("unreal_beside.jpg", "unreal_*.png", "*.mp4", "*.gif") for f in glob.glob(os.path.join(out, kind))), sep="\n")
 
 
 def main():

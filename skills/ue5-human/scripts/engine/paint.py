@@ -183,6 +183,21 @@ def jersey(d, wide, knit, broad):
     return on, grey[..., None] * np.array((1., 1.02, 1.06)), step(-.0012, .0012, d) * .0014 + band * on * .0004 - stitch * .0004 + (knit - .5) * on * .00008
 
 
+def socks(c, n, place, arm, seen, spec):
+    """Ribbed cotton up to a height, with a cuff: the skin's colour and slopes with them on, and where they are."""
+    x, y, z = place[..., 0], place[..., 1], place[..., 2]
+    d = spec["socks"] - z
+    on = step(-.0008, .0008, d) * (arm < .2)
+    turn = np.arctan2(y - np.interp(z, (0, .10, .50), (.02, .02, 0)), abs(x) - np.interp(z, (0, .10, .50, .90), (.150, .143, .125, .095)))
+    rib = .5 + .5 * np.cos(turn * 52)
+    cuff = step(.0245, .0235, d)
+    colour = np.array(spec.get("socks_colour", (.6, .6, .58)), np.float32) / max(spec.get("dark", .5) * 2, .5)
+    knit = noise(SIZE, SIZE, 2, 71, 1)
+    shade = (.80 + .20 * rib) * (1 + (knit - .5) * .14) * (1 - .18 * step(.0012, 0, abs(d - .024)))
+    height = step(-.0012, .0015, d) * .0016 + rib * on * .00045 + cuff * on * .0008
+    return c + (np.clip(colour * shade[..., None], 0, .9) - c) * on[..., None], n * (1 - on[..., None]) + slopes(blur(height.astype(np.float32), .6), place, seen), on
+
+
 BOXERS, BRIEFS, TOP = (.73, 1.01), (.815, .995), 1.165    # from where to where, in metres above the floor
 NECK, STRAP, ARMHOLE = (1.345, 1.455), (.076, .104), 1.325    # how low the neck is cut and where the straps begin; their inner and outer edge
 
@@ -222,6 +237,9 @@ def skin(out, name, at, spec, original):
     on, cloth_, height = jersey(d, wide, noise(SIZE, SIZE, 2, 61, 1), noise(SIZE, SIZE, 60, 62))
     c += (cloth_ - c) * on[..., None]
     n = n * (1 - on[..., None]) + slopes(blur(height.astype(np.float32), .7), place, seen)
+    if spec.get("socks"):    # knitted on: no shoe can come through them
+        c, n, more = socks(c, n, place, arm, seen, spec)
+        on = np.maximum(on, more)
     rough, deep, cavity = rough + (.88 - rough) * on, deep * (1 - on), cavity + (1 - .3 * step(.004, 0, abs(d)) - cavity) * on    # no light goes into cloth: by that face.py knows it from skin
     save(out, f"{name}_skin_colour", spread(to_srgb(c), seen, 16))
     save(out, f"{name}_skin_normal", spread(packed(n), seen, 16))
@@ -358,7 +376,7 @@ def cloth(at, seen, original, bumps, spec, part):
     c *= 1 + ridge * {"denim": .85, "twill": .25}.get(kind, .14) - np.clip(hollow, 0, 1) * .15
     c *= .86 + .28 * fade
     c *= 1 + (noise(h, w, 2.4, 17, 2) - .5) * {"denim": .55, "flannel": .34, "fleece": .22, "knit": .2}.get(kind, .16)
-    if part == "trousers":
+    if part == "trousers" and "skirts/" not in spec["trousers"]:
         knee = step(.13, .02, abs(place[..., 2] - .50)) * step(.02, -.05, place[..., 1])
         thigh = step(.95, .60, place[..., 2]) * step(.35, .55, place[..., 2]) * step(.02, -.05, place[..., 1])
         c *= 1 + (knee * .35 + thigh * .28) * (1 if kind == "denim" else .30) * (.6 + .8 * fade)

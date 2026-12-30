@@ -39,3 +39,16 @@ The open route's people (`open_people.jpg`, `open_face.gif`, `open_walk.gif`):
 - shoes biker boots male (Jonas, Amara): by [Mindfront](http://www.makehumancommunity.org/node/624), CC BY, altered to fit
 - tennis shoes (Mila): by [punkduck](http://www.makehumancommunity.org/node/748), CC BY, altered to fit
 - ballet flats (Ruth): by [MargaretToigo](http://www.makehumancommunity.org/node/1734), CC0, altered to fit
+
+From pictures, and in skirts (`like_pictures.jpg`, `skirts.jpg`, `skirt_walk.gif`):
+
+- The two people in the pictures that were given, and the last one in a skirt: MetaHumans, made with Epic Games' MetaHuman Creator from the presets Sunita and Victor, under the [Unreal Engine licence](https://www.unrealengine.com/eula)
+- All others: heads from ICT-FaceKit, MIT, and bodies and skins from MakeHuman, CC0, as above
+- Skirts, socks, lace, bows and headdress: made by this kit
+- old female sweater: by [janexx](http://www.makehumancommunity.org/node/2767), CC BY, altered to fit
+- male shirt untucked bd1: by [Elvaerwyn](http://www.makehumancommunity.org/node/1800), CC BY, altered to fit
+- ruffle sleeve peasant blouse 1: by [Elvaerwyn](http://www.makehumancommunity.org/node/1256), CC BY, altered to fit
+- crude t-shirt female: by [Joel Palmius](http://www.makehumancommunity.org/node/894), CC0, altered to fit
+- knitted sweater 01: by [Mindfront](http://www.makehumancommunity.org/node/660), CC BY, altered to fit
+- shoes biker boots male: by [Mindfront](http://www.makehumancommunity.org/node/624), CC BY, altered to fit
+- ballet flats: by [MargaretToigo](http://www.makehumancommunity.org/node/1734), CC0, altered to fit

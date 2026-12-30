@@ -15,9 +15,10 @@ try:
     _, spec = person.load(path)
 except person.Wrong as e:
     raise SystemExit(f"STOP: {e}")
-APART = ("head", "source", "preset", "grooms", "person", "accessories", "face", "marks", "eyes", "complexion", "hair")
+APART = ("head", "source", "preset", "grooms", "person", "accessories", "face", "marks", "eyes", "complexion", "hair", "pictures")
 out = {k: spec[k] for k in ("source", "preset", "grooms", "person") if k in spec}
 with open(to, "w", encoding="utf-8") as f:
     if "face" in spec:
         out["open"] = {k: spec[k] for k in ("face", "eyes", "complexion", "hair")}
+        out["pictures"] = spec["pictures"]
     json.dump(dict(out, packs=person.packs(spec), body_is={k: v for k, v in spec.items() if k not in APART}), f, indent=1)

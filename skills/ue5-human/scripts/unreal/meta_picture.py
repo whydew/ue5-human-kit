@@ -27,6 +27,9 @@ SETTLE, START = 60, 30    # frames before the first picture, for hair to come to
 # view: (camera from, camera to, field of view), in centimetres; the person faces +Y
 BY_HEAD = ("face", "near", "close", "aside")    # their heights count from the head bone, or the tall lose their hair and the short are seen from above
 STILLS = {"face": ((18, 95, 7), (0, 5, 4), 28), "near": ((60, 150, 10), (0, 0, -15), 34), "front": ((50, 520, 115), (0, 0, 85), 20), "back": ((-70, -520, 125), (0, 0, 85), 20)}
+LIKE = f"{FROM}/{WHO}_likeness.json"    # somebody made from pictures: they are also seen as the camera of the front one saw them
+if os.path.exists(LIKE):
+    STILLS["like"] = None
 LAYERS = {"all": "body hair clothes", "hair": "body hair", "body": "body", "clothes": "clothes"}    # picture: what is seen in it. Hair once hidden stays hidden: it comes back tangled
 CLIPS = {"walk": ("Walk/MF_Unarmed_Walk_Fwd", {"quarter": ((-300, 430, 125), (0, 0, 85), 20), "side": ((-520, 0, 105), (0, 0, 85), 20)}),
          "run": ("Jog/MF_Unarmed_Jog_Fwd", {"quarter": ((-300, 430, 125), (0, 0, 84), 23), "side": ((-520, 0, 105), (0, 0, 84), 23)}),
@@ -225,6 +228,9 @@ class Film:
     def aim(s, views):
         s.now = dict(zip(views, s.eyes))
         for view, eye in s.now.items():
+            if view == "like":
+                s.as_pictured(eye)
+                continue
             at, to, wide = views[view]
             at, to = unreal.Vector(*at), unreal.Vector(*to)
             if view in BY_HEAD:
@@ -232,6 +238,23 @@ class Film:
                 at.z, to.z = at.z + head, to.z + head
             eye.set_actor_location_and_rotation(at, unreal.MathLibrary.find_look_at_rotation(at, to), False, True)
             eye.capture_component2d.set_editor_property("fov_angle", wide)
+
+    def as_pictured(s, eye):
+        """The camera face.py worked out, carried along with the head from how it was built to how it is held now. It looks straight ahead: pictures.py cuts out the part the picture shows."""
+        with open(LIKE, encoding="utf-8") as f:
+            c = json.load(f)
+        row = lambda k, sign=1: unreal.Vector(*(sign * a * b for a, b in zip(c["R"][k], (1, -1, 1))))    # its right, away and up, in Unreal's axes
+        middle = unreal.Vector(*(100 * a * b for a, b in zip(c["middle"], (1, -1, 1))))
+        away = row(1)
+        built = unreal.AnimPoseExtensions.get_ref_bone_pose(unreal.AnimPoseExtensions.get_reference_pose(s.body.get_skeletal_mesh_asset().skeleton), "head", unreal.AnimPoseSpaces.WORLD)
+        moved = lambda t: unreal.MathLibrary.compose_transforms(unreal.MathLibrary.make_relative_transform(t, built), s.body.get_socket_transform("head"))
+        at = moved(unreal.Transform(middle - away * (100 * c["far"]), unreal.MathLibrary.make_rot_from_xz(away, row(2)), unreal.Vector(1, 1, 1)))
+        eye.set_actor_location_and_rotation(at.translation, at.rotation.rotator(), False, True)
+        (w, h), (x, y), focal = c["size"], c["at"], c["scale"] * c["far"]
+        half = max(max(x, w - x), max(y, h - y) * WIDE / HIGH) / focal    # as wide as it takes to have the whole picture in it
+        eye.capture_component2d.set_editor_property("fov_angle", 2 * math.degrees(math.atan(half)))
+        with open(LIKE, "w", encoding="utf-8") as f:
+            json.dump(dict(c, half=half), f)
 
     def look(s):
         for eye in s.now.values():
@@ -314,7 +337,9 @@ class Film:
             s.look()
 
     def stills(s, _):
-        yield from s.rest(SETTLE)
+        yield from s.rest(SETTLE // 2)
+        s.aim(STILLS)    # the head is held as it will be only now
+        yield from s.rest(SETTLE // 2)
         s.keep("unreal_{}")
         s.aim({"": STILLS["front"]})
         for name, seen in LAYERS.items():

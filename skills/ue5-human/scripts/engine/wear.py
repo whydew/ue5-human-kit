@@ -11,7 +11,7 @@ from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
 import poses
-from mesh import covered, limit, nearest, places, put, soft, triangles
+from mesh import covered, limit, nearest, noted, places, put, soft, triangles
 from raster import draw
 
 WIDE = .55    # the same for an open person, whose skin is only drawn round the openings: Unreal bends skin and cloth a little unlike Blender, and with .1 there were flecks
@@ -150,6 +150,19 @@ def eased(w, names, p, e, reach=.12, jump=.3):
             a += much * ((np.bincount(near[:, 0], a[near[:, 1]], len(p)) + np.bincount(near[:, 1], a[near[:, 0]], len(p))) / count - a)
         out[:, j] = a
     return out / np.maximum(out.sum(1, keepdims=True), 1e-9)
+
+
+def carrier(bone, names):
+    """The bone among `names`, those the skin goes with, that turns as this one does. A MetaHuman's skin leaves out the thigh itself: it hangs on helpers round it."""
+    found = next((n for n in (bone, bone[:-2] + "_twistCor_01" + bone[-2:], bone[:-2] + "_twist_01" + bone[-2:]) if n in names), None)
+    if not found:
+        raise SystemExit(f"STOP: no bone of this body can carry what hangs on {bone}")
+    return found
+
+
+def skirted(o):
+    """Which points of what is worn are of a skirt (skirts.py): it goes with both legs, one may look in from below, and there it is right."""
+    return noted(o, "Skirt")[:, 0] > .5 if "Skirt" in o.data.attributes else np.zeros(len(o.data.vertices), bool)
 
 
 def trees(p, parts):
@@ -375,6 +388,15 @@ class Wearer:
         p, own = places(whole) * .01, np.zeros((len(whole.data.vertices), len(s.names)), np.float32)
         was, bones = pulls(whole)
         own[worn] = s.own(p[worn], was[worn], bones)
+        hangs = skirted(whole)
+        beside, free = own[hangs], np.zeros((int(hangs.sum()), len(s.names)), np.float32)
+        for j, n in enumerate(bones):
+            if was[hangs, j].any():
+                free[:, s.names.index(carrier(n, s.names))] += was[hangs, j]
+        still = noted(whole, "Still")[hangs, 0] > .5 if "Still" in whole.data.attributes else np.zeros(len(free), bool)
+        waist = np.where(still, 0, np.clip((p[hangs, 2] - .80) / .17, 0, 1))[:, None]    # about the hips it goes as the skin does, like trousers, or a hip comes out when the leg swings back; further down it hangs
+        waist = waist * waist * (3 - 2 * waist)
+        own[hangs] = beside * waist + free * (1 - waist)
         feet = [[s.names.index(n + t) for n in ("foot", "ball")] for t in ("_l", "_r")]
         bare = own.copy()
         for (j, _), sign in zip(feet, (1, -1)):
@@ -528,6 +550,7 @@ class Dressed:
         if "shoes" in slots:
             part[np.unique(s.cloth[kind == slots.index("shoes")])] = 2
         s.part, s.kind = part, part[s.cloth[:, 0]]
+        s.hangs = skirted(worn)
         s.p, s.q = places(body).astype(float), places(worn).astype(float)
         s.wp, s.wq = s.pulls(body), s.pulls(worn)
         s.split = parting(s.p, s.skin)
@@ -649,10 +672,13 @@ class Dressed:
             hidden[s.under["skin"]] = True
             if s.open:
                 hidden &= np.array([s.open.find(v)[2] > DEEP for v in s.p])
+            if s.hangs.any():    # under the hem that a step lifts, legs are to be seen up to the hip, and the lap of who sits. What comes through the cloth look() counts everywhere
+                hidden &= s.p[:, 2] > s.at["thigh_l"].z + 6
             edge = tree(s.q[s.rim(s.kind < 2)]) if (s.kind < 2).any() else None
             neck = s.at["neck_01"].z - 1    # a wide neckline shows the inside of its own back
             inner = np.array([k < 2 and edge.find(v)[2] > DEEP and not (v[2] > neck and abs(v[0]) < 11) for k, v in zip(s.kind, s.q[s.cloth].mean(1))], bool)
             drawn_ = np.nonzero(~s.away)[0]
+            inner &= ~s.hangs[s.cloth].any(1)
             s.faces = np.concatenate([s.skin[drawn_], s.cloth + len(s.p)])
             s.plain = np.concatenate([hidden[s.skin[drawn_]].all(1) * 1, inner * 2])
             s.lie = np.concatenate([s.p[s.skin[drawn_]].mean(1), s.q[s.cloth].mean(1)])
@@ -696,7 +722,7 @@ class Dressed:
     def flaps(s, corner, ways, ahead, f, eyes):
         """Of the faces f, one for every spot of the view (eyes: where each is looked at from), those of trousers that have behind their front their back, and close behind that the front
         of the same garment again. Loose cloth lies in folds on a shin. Spot by spot: a face told by its middle alone made the answer 2 or 7 cm2 by the grid."""
-        part = np.concatenate([np.full(len(s.faces) - len(s.cloth), -1), s.kind])
+        part = np.concatenate([np.full(len(s.faces) - len(s.cloth), -1), np.where(s.hangs[s.cloth[:, 0]], -1, s.kind)])    # tiers lie over one another
         cloth = BVHTree.FromPolygons(corner.reshape(-1, 3).tolist(), np.arange(corner.size // 3).reshape(-1, 3).tolist())
         down, bad = Vector(-ahead), np.zeros(len(f), bool)
         for i in np.nonzero((part[f] == 1) & (s.lie[f][:, 2] > 55) & ((ways @ ahead)[f] > .35))[0]:
@@ -721,7 +747,7 @@ def cut_shafts(whole, inside=5.):
     gone = np.zeros(len(p), bool)
     for sign in (1, -1):
         low = (p[:, 0] * sign > 0) & (p[:, 2] < 60)
-        boot, leg = np.nonzero(low & (slot == slots.index("shoes")))[0], np.nonzero(low & (slot == slots.index("clothes")) & second)[0]
+        boot, leg = np.nonzero(low & (slot == slots.index("shoes")))[0], np.nonzero(low & (slot == slots.index("clothes")) & second & ~skirted(whole))[0]
         if not len(boot) or not len(leg):
             continue
         middle = (p[leg, :2].max(0) + p[leg, :2].min(0)) / 2
@@ -751,7 +777,9 @@ def keep_knees(rig, whole, above=12., below=9.):
     held = np.zeros(len(p), bool)
     for t, sign in (("_l", 1), ("_r", -1)):
         knee = rig.data.bones["calf" + t].head_local
-        held |= (c[:, 1] > .5) & (p[:, 0] * sign > 0) & (p[:, 2] < knee.z + above) & (p[:, 2] > knee.z - below) & (p[:, 1] < knee.y + 1)
+        held |= (c[:, 1] > .5) & ~skirted(whole) & (p[:, 0] * sign > 0) & (p[:, 2] < knee.z + above) & (p[:, 2] > knee.z - below) & (p[:, 1] < knee.y + 1)
+    if "Trim" in whole.data.attributes:    # red once more: lace and satin, in their own colour
+        c[:, 0] = noted(whole, "Trim")[:, 0] > .5
     c[held, 2] = np.random.default_rng(1).uniform(.2, 1, held.sum())
     colours.foreach_set("color", c.ravel())
     print("WEAR points held at the knees:", int(held.sum()))
@@ -954,6 +982,9 @@ def let_out(rig, body, worn, cut=None, turns=18, step=.5, most=4.):
                 break
             d.q[on] += .5 * (around(d.q, edges) - d.q)[on]
         print("WEAR leaning faces on the trunk:", int((leans & trunk[d.cloth].all(1)).sum()), "left")
+    if "Still" in worn.data.attributes:
+        still = noted(worn, "Still")[:, 0] > .5
+        d.q[still] = rest[still]
     worn.data.vertices.foreach_set("co", d.q.astype(np.float32).ravel())
     worn.data.update()
 
@@ -979,6 +1010,8 @@ def hidden_skin(rig, body, worn):
     out[ids] = covered(d.p[ids] - ways[ids] * .3, ways[ids], d.tree(d.q), 15.)
     if "narrow" in rig and d.open:    # an open person's is only left out while they are dressed, and nobody looks in so far
         out[ids] |= np.array([d.open.find(v)[2] > (INSIDE if v[2] < 138 else COLLAR) for v in d.p[ids]])
+    if d.hangs.any():    # but no leg under a skirt
+        return (d.closed(out, DEEP) & (d.p[:, 2] > d.split + 4))[d.skin].all(1)
     return d.closed(out, DEEP)[d.skin].all(1)    # what is left as an island far from any opening is under cloth too, though it may have come through: an armpit
 
 

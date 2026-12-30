@@ -105,7 +105,7 @@ class Graph:
 def parent(name, build, *pictures):
     """A shared material, made once. An old one is replaced by deleting it: the people who wear it are given the new one the next time they are imported."""
     path = f"{SHARED}/{name}_v{VERSION}"
-    return lib.load_asset(path) if lib.does_asset_exist(path) else build(Graph(f"{name}_v{VERSION}", **SKIN if name == "M_Skin" else {"two_sided": True}), *pictures)
+    return lib.load_asset(path) if lib.does_asset_exist(path) else build(Graph(f"{name}_v{VERSION}", **SKIN if name == "M_Skin" else {"two_sided": True, **({"blend_mode": unreal.BlendMode.BLEND_MASKED} if name == "M_ClothLace" else {})}), *pictures)
 
 
 SKIN = dict(blend_mode=unreal.BlendMode.BLEND_MASKED, shading_model=unreal.MaterialShadingModel.MSM_SUBSURFACE_PROFILE)
@@ -124,19 +124,33 @@ def skin(g, colour, normal, masks):
     return g.done()
 
 
-def cloth(g, colour, normal, masks, weave):
+def cloth(g, colour, normal, masks, weave, laced=False):
     c, n, k, v, uv = g.picture("Colour", colour, "colour"), g.picture("Normal", normal, "normal"), g.picture("Masks", masks, "masks"), g.node("VertexColor"), g.node("TextureCoordinate")
     shirt, trousers = g.colour("Shirt", (.45, .45, .44, 1)), g.colour("Trousers", (.05, .07, .12, 1))
     sw, tw = g.colour("ShirtWeave", (20, 20, .7, 0)), g.colour("TrousersWeave", (20, 20, .7, 0))    # repeats across the sheet, up it, and how strong
     a = g.picture("ShirtThreads", weave, "normal", g.code("return UV*W.xy;", 2, UV=(uv, ""), W=(sw, "")))
     b = g.picture("TrousersThreads", weave, "normal", g.code("return UV*W.xy;", 2, UV=(uv, ""), W=(tw, "")))
     fuzz = g.node("Fresnel", exponent=3., base_reflect_fraction=0.)    # loose fibres catch the light at the edges
-    g.out(g.code("return lerp(S,T,step(.5,V.g))*C*3.7*K.g*(1+F*.6);", 3, S=(shirt, ""), T=(trousers, ""), V=(v, "RGB"), C=(c, "RGB"), K=(k, "RGB"), F=(fuzz, "")), "BASE_COLOR")
-    g.out(g.code("float2 w=V.g>.5?B.xy*Q.z:A.xy*P.z; return normalize(float3(N.xy/max(N.z,.2)+w,1));", 3, V=(v, "RGB"), N=(n, "RGB"), A=(a, "RGB"), B=(b, "RGB"), P=(sw, ""), Q=(tw, "")), "NORMAL")
+    if laced:    # what is red in its vertex colour is lace or satin (trims.py), in a third colour; lace has holes
+        trim = g.colour("Trim", (.75, .73, .70, 1))
+        g.out(g.code("float3 D=lerp(lerp(S,T,step(.5,V.g)),R,step(.5,V.r)); return D*C*3.7*K.g*(1+F*.6);", 3, S=(shirt, ""), T=(trousers, ""), R=(trim, ""), V=(v, "RGB"), C=(c, "RGB"), K=(k, "RGB"), F=(fuzz, "")), "BASE_COLOR")
+        g.out(g.code("return lerp(1,A,step(.5,V.r));", 1, V=(v, "RGB"), A=(c, "A")), "OPACITY_MASK")
+        g.out(g.code("float2 w=(V.g>.5?B.xy*Q.z:A.xy*P.z)*(1-step(.5,V.r)); return normalize(float3(N.xy/max(N.z,.2)+w,1));", 3, V=(v, "RGB"), N=(n, "RGB"), A=(a, "RGB"), B=(b, "RGB"), P=(sw, ""), Q=(tw, "")), "NORMAL")
+    else:
+        g.out(g.code("return lerp(S,T,step(.5,V.g))*C*3.7*K.g*(1+F*.6);", 3, S=(shirt, ""), T=(trousers, ""), V=(v, "RGB"), C=(c, "RGB"), K=(k, "RGB"), F=(fuzz, "")), "BASE_COLOR")
+        g.out(g.code("float2 w=V.g>.5?B.xy*Q.z:A.xy*P.z; return normalize(float3(N.xy/max(N.z,.2)+w,1));", 3, V=(v, "RGB"), N=(n, "RGB"), A=(a, "RGB"), B=(b, "RGB"), P=(sw, ""), Q=(tw, "")), "NORMAL")
     g.out(g.code("return K.r;", 1, K=(k, "RGB")), "ROUGHNESS")
     g.out(g.code("return .22;", 1, K=(k, "RGB")), "SPECULAR")
     g.out(g.code("return K.g;", 1, K=(k, "RGB")), "AMBIENT_OCCLUSION")
     return g.done()
+
+
+def dressed_in(said, colours, *pictures):
+    """The parent for somebody's clothes: with lace, satin and their colour for whoever wears any."""
+    if not (said.get("lace") or said.get("bows") or said.get("headdress")):
+        return parent("M_Cloth", cloth, *pictures)
+    colours["Trim"] = (*said.get("trim_colour", (.75, .73, .70)), 1)
+    return parent("M_ClothLace", lambda *a: cloth(*a, laced=True), *pictures)
 
 
 def shoe(g, colour):

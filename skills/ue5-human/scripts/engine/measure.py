@@ -157,7 +157,8 @@ def main():
 
     # How far the face is from its source is for eyes to judge; that nothing was done to it is not.
     own = spec["face"]["own"]
-    tell("a face of their own", own <= .7, f"{own:.0%} of the source's shape is left (at most 70%)")
+    drawn = "front" in spec["pictures"]
+    tell("a face of their own", drawn or own <= .7, "its shape comes from their pictures, not from the skin's source" if drawn else f"{own:.0%} of the source's shape is left (at most 70%)")
     return found
 
 

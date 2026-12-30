@@ -150,7 +150,7 @@ class Tailor:
             colours[part.capitalize()] = (*s.said[part + "_colour"], 1)
             colours[part.capitalize() + "Weave"] = (across / s.k["WIDE"][kind], up / s.k["WIDE"][kind], s.k["DEEP"][kind], 0)
             pictures[part.capitalize() + "Threads"] = weaves[kind]
-        cloth = s.k["parent"]("M_Cloth", s.k["cloth"], s.start("colour"), s.start("normal"), s.start("masks"), s.start("normal"))
+        cloth = s.k["dressed_in"](s.said, colours, s.start("colour"), s.start("normal"), s.start("masks"), s.start("normal"))
         return s.k["worn"]("clothes", cloth, pictures, colours)
 
     def other(s, slot, name):

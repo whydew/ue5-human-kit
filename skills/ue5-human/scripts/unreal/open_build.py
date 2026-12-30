@@ -342,7 +342,7 @@ def cloth(said):
         maps[part.capitalize() + "Threads"] = K["texture"](f"weave_{kind}_normal", SHARED)
         colours[part.capitalize()] = (*said[part + "_colour"], 1)
         colours[part.capitalize() + "Weave"] = (across / K["WIDE"][kind], up / K["WIDE"][kind], K["DEEP"][kind], 0)
-    return worn("clothes", K["parent"]("M_Cloth", K["cloth"], plain("colour"), plain("normal"), plain("masks"), plain("normal")), maps, colours)    # nobody's own picture: this parent is everybody's
+    return worn("clothes", K["dressed_in"](said, colours, plain("colour"), plain("normal"), plain("masks"), plain("normal")), maps, colours)    # nobody's own picture: this parent is everybody's
 
 
 # --- meshes ------------------------------------------------------------------------------------------------------------------------------

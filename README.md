@@ -21,7 +21,9 @@ The [open route](skills/ue5-human/OPEN.md) needs no Epic account: a free head wi
 
 ## Design a character with drawings
 
-For drawings, install [ue5-portrait](skills/ue5-portrait/SKILL.md) separately by copying its folder into your agent's skills folder. Try `$ue5-portrait invent a retired ferry captain in a yellow raincoat`. You can also supply photos to guide an original character's build, coloring and style. **It deletes local original uploads after successful verification unless you ask to keep them.** The [sheet checker](skills/ue5-portrait/CHECK.md) is read-only. Your agent can use the approved drawings to choose MetaHuman settings and compare the Unreal results by eye. Automatic fitting is still separate.
+For drawings, install [ue5-portrait](skills/ue5-portrait/SKILL.md) separately by copying its folder into your agent's skills folder. Try `$ue5-portrait invent a retired ferry captain in a yellow raincoat`. You can also supply photos to guide an original character's build, coloring and style. **It deletes local original uploads after successful verification unless you ask to keep them.** The [sheet checker](skills/ue5-portrait/CHECK.md) is read-only. On the open route the kit then [shapes the face and body to the drawings by itself](skills/ue5-human/OPEN.md#make-them-look-like-pictures) and shows you both side by side. A MetaHuman is fitted to them by eye.
+
+![Two people made from pictures: the picture, ours in Unreal, and both over one another](docs/like_pictures.jpg)
 
 ## Install
 
@@ -44,6 +46,12 @@ Then ask your agent, in your project's folder:
 > Make me a park ranger, mid-twenties, long brown hair, green plaid shirt and cargo trousers, and put her in my Unreal project.
 
 The first run sets everything up. It downloads about 300 MB to 1 GB of free clothes and skins, once.
+
+## Skirts and lace
+
+![Five people in skirts](docs/skirts.jpg)
+
+Six skirts, cut round whoever wears them, for both routes. The open route also has socks, bows and a lace headdress.
 
 ## The four commands
 
@@ -73,7 +81,7 @@ Body, hair, shirt, trousers, shoes and accessories (glasses, hats, a bag; MetaHu
 
 - **Licences.** Clothes and accessories are CC BY or CC0. Each person comes with a `CREDITS.md`: ship it with your game. MetaHumans come under [Epic's terms](https://www.metahuman.com/license): use them in your game, but don't put the finished files in a public repo.
 - **Nobody real.** Faces are reshaped into new people. Please don't use it to copy real ones.
-- **Not yet:** lip sync, expressions for MetaHumans, swinging hair, accessories on the open route, dresses, belts, scarves, backpacks.
+- **Not yet:** lip sync, expressions for MetaHumans, swinging hair, glasses, hats and bags on the open route, belts, scarves, backpacks.
 - **Tested on** Windows 11 with Blender 5.3 and Unreal 5.9. Mac and Linux paths are in the code, but nobody has tried them.
 
 ## Working on the kit
